@@ -4694,12 +4694,40 @@ app.registerExtension({
                 });
             }
 
+            const footer = document.createElement("div");
+            footer.className = "flex w-full items-center pt-0.5";
+
+            const searchFooterBtn = document.createElement("button");
+            searchFooterBtn.type = "button";
+            searchFooterBtn.disabled = true;
+            searchFooterBtn.setAttribute("data-testid", "hf-search-footer-btn");
+            searchFooterBtn.className = `${NATIVE_SECONDARY_BTN_CLASS} w-full justify-center font-medium`;
+            Object.assign(searchFooterBtn.style, {
+                width: "100%",
+                height: "32px",
+                minHeight: "32px",
+                borderRadius: "6px",
+                fontSize: "12px",
+                fontWeight: "500",
+            });
+            const searchFooterIcon = document.createElement("i");
+            searchFooterIcon.className = "pi pi-spinner-dotted pi-spin inline-flex size-4 shrink-0 items-center justify-center text-xs leading-none";
+            searchFooterIcon.setAttribute("aria-hidden", "true");
+            const searchFooterLabel = document.createElement("span");
+            searchFooterLabel.setAttribute("data-testid", "hf-search-footer-label");
+            searchFooterLabel.className = "truncate";
+            searchFooterLabel.textContent = skipModeActive ? "Skipping unresolved..." : "Looking for links...";
+            searchFooterBtn.appendChild(searchFooterIcon);
+            searchFooterBtn.appendChild(searchFooterLabel);
+            footer.appendChild(searchFooterBtn);
+
             panel.appendChild(headerRow);
             if (!listEl) {
                 panel.appendChild(detailEl);
             } else {
                 panel.appendChild(listEl);
             }
+            panel.appendChild(footer);
             panel.appendChild(closeBtn);
             dlg.appendChild(panel);
 
@@ -4741,6 +4769,7 @@ app.registerExtension({
                     }
                 },
                 setSkipMode: (active) => {
+                    searchFooterLabel.textContent = active ? "Skipping unresolved..." : "Looking for links...";
                     for (const sr of searchRows) {
                         if (!sr.skipped) {
                             sr.skipBtn.disabled = Boolean(active);
