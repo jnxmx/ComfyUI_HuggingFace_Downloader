@@ -3505,6 +3505,41 @@ def setup(app_or_server):
         daemon=True,
     ).start()
 
+    def _external_backup_watcher():
+        import tempfile as _tf
+        ipc_dir = os.path.join(_tf.gettempdir(), "hf_downloader_backup_tasks")
+        own_name = f"{os.getpid()}.json"
+        last_sig = None
+        while True:
+            try:
+                if os.path.isdir(ipc_dir):
+                    entries = []
+                    for fname in sorted(os.listdir(ipc_dir)):
+                        if not fname.endswith(".json") or fname == own_name:
+                            continue
+                        fpath = os.path.join(ipc_dir, fname)
+                        try:
+                            st = os.stat(fpath)
+                            entries.append((fname, st.st_mtime_ns, st.st_size))
+                        except OSError:
+                            pass
+                    sig = tuple(entries)
+                    if sig != last_sig:
+                        last_sig = sig
+                        _broadcast_download_status_ws(force=True)
+                elif last_sig:
+                    last_sig = None
+                    _broadcast_download_status_ws(force=True)
+            except Exception:
+                pass
+            time.sleep(1.0)
+
+    threading.Thread(
+        target=_external_backup_watcher,
+        name="hf-dl-external-backup-watcher",
+        daemon=True,
+    ).start()
+
     def _safe_add_route(method: str, path: str, handler):
         try:
             _bind_route_target(app_or_server, method, path, handler)

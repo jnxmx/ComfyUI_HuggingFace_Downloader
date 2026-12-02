@@ -29,10 +29,66 @@ CUSTOM_NODES_SNAPSHOT_RETRY_DELAY_SECONDS = 5
 
 _BACKUP_TASK_RETENTION_SECONDS = 300
 _BACKUP_TERMINAL_STATUSES = {"completed", "cancelled", "failed"}
+_BACKUP_IPC_DIR = os.path.join(tempfile.gettempdir(), "hf_downloader_backup_tasks")
 _backup_tasks = {}
 _backup_cancel_events = {}
 _backup_tasks_lock = threading.Lock()
 _backup_status_notifier = None
+
+
+def _is_pid_alive(pid: int, updated_at: float | None = None) -> bool:
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    if os.path.isdir("/proc"):
+        return os.path.isdir(f"/proc/{pid}")
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except Exception:
+            return False
+    return bool(updated_at and (time.time() - float(updated_at)) < 3600)
+
+
+def _is_external_task_cancelled(task_id: str) -> bool:
+    if not task_id:
+        return False
+    try:
+        return os.path.exists(os.path.join(_BACKUP_IPC_DIR, f"cancel_{task_id}"))
+    except Exception:
+        return False
+
+
+def _persist_process_backup_tasks_locked() -> None:
+    try:
+        path = os.path.join(_BACKUP_IPC_DIR, f"{os.getpid()}.json")
+        if not _backup_tasks:
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+            return
+        os.makedirs(_BACKUP_IPC_DIR, exist_ok=True)
+        tmp_path = f"{path}.tmp.{threading.get_ident()}"
+        payload = {
+            "pid": os.getpid(),
+            "updated_at": time.time(),
+            "tasks": _backup_tasks,
+        }
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.replace(tmp_path, path)
+    except Exception:
+        pass
 
 
 def set_backup_status_notifier(callback) -> None:
@@ -63,6 +119,12 @@ def _prune_old_backup_tasks_locked(now: float) -> None:
     for task_id in to_delete:
         _backup_tasks.pop(task_id, None)
         _backup_cancel_events.pop(task_id, None)
+        try:
+            cancel_marker = os.path.join(_BACKUP_IPC_DIR, f"cancel_{task_id}")
+            if os.path.exists(cancel_marker):
+                os.remove(cancel_marker)
+        except Exception:
+            pass
 
 
 def _register_backup_task(kind: str, folder: str, repo_name: str, total_files: int = 0) -> tuple[str, threading.Event]:
@@ -90,6 +152,7 @@ def _register_backup_task(kind: str, folder: str, repo_name: str, total_files: i
             "finished_at": None,
         }
         _backup_cancel_events[task_id] = ev
+        _persist_process_backup_tasks_locked()
     _notify_backup_status_change(force=True)
     return task_id, ev
 
@@ -103,12 +166,17 @@ def _update_backup_task(task_id: str, fields: dict) -> None:
         existing = _backup_tasks.get(task_id)
         if not existing:
             return
+        if _is_external_task_cancelled(task_id):
+            ev = _backup_cancel_events.get(task_id)
+            if ev:
+                ev.set()
         prev_status = existing.get("status")
         for key, value in fields.items():
             if value is not None:
                 existing[key] = value
         existing["updated_at"] = now
         status_changed = ("status" in fields and fields.get("status") != prev_status)
+        _persist_process_backup_tasks_locked()
     _notify_backup_status_change(force=status_changed)
 
 
@@ -116,7 +184,60 @@ def get_backup_tasks_snapshot() -> dict:
     now = time.time()
     with _backup_tasks_lock:
         _prune_old_backup_tasks_locked(now)
-        return {task_id: dict(info) for task_id, info in _backup_tasks.items()}
+        snapshot = {task_id: dict(info) for task_id, info in _backup_tasks.items()}
+
+    # Merge backup tasks registered by external processes (e.g. startup CLI restore)
+    try:
+        if os.path.isdir(_BACKUP_IPC_DIR):
+            own_file = f"{os.getpid()}.json"
+            for name in os.listdir(_BACKUP_IPC_DIR):
+                if not name.endswith(".json") or name == own_file:
+                    continue
+                stem = name[:-5]
+                if not stem.isdigit():
+                    continue
+                fpath = os.path.join(_BACKUP_IPC_DIR, name)
+                try:
+                    with open(fpath, "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                except Exception:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                ext_pid = data.get("pid")
+                ext_tasks = data.get("tasks")
+                if not isinstance(ext_tasks, dict):
+                    continue
+                pid_alive = _is_pid_alive(ext_pid, data.get("updated_at"))
+                kept_any = False
+                for tid, info in ext_tasks.items():
+                    if not isinstance(info, dict):
+                        continue
+                    status = str(info.get("status") or "").strip().lower()
+                    finished_at = info.get("finished_at")
+                    if status in _BACKUP_TERMINAL_STATUSES:
+                        if finished_at and (now - finished_at) > _BACKUP_TASK_RETENTION_SECONDS:
+                            continue
+                        kept_any = True
+                        if tid not in snapshot:
+                            snapshot[tid] = dict(info)
+                    elif pid_alive:
+                        kept_any = True
+                        if tid not in snapshot:
+                            entry = dict(info)
+                            if _is_external_task_cancelled(tid):
+                                entry["status"] = "cancelling"
+                                entry["phase"] = "cancelling"
+                            snapshot[tid] = entry
+                if not kept_any and not pid_alive:
+                    try:
+                        os.remove(fpath)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+    return snapshot
 
 
 def cancel_backup_task(task_id: str = "", cancel_all: bool = False) -> list[str]:
@@ -147,6 +268,46 @@ def cancel_backup_task(task_id: str = "", cancel_all: bool = False) -> list[str]
                 abort_transfer_needed = True
             info["updated_at"] = now
             cancelled_ids.append(tid)
+        if cancelled_ids:
+            _persist_process_backup_tasks_locked()
+
+    # Also signal cancellation to any live external process tasks
+    try:
+        if os.path.isdir(_BACKUP_IPC_DIR):
+            own_file = f"{os.getpid()}.json"
+            for name in os.listdir(_BACKUP_IPC_DIR):
+                if not name.endswith(".json") or name == own_file:
+                    continue
+                stem = name[:-5]
+                if not stem.isdigit():
+                    continue
+                fpath = os.path.join(_BACKUP_IPC_DIR, name)
+                try:
+                    with open(fpath, "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                except Exception:
+                    continue
+                if not isinstance(data, dict) or not _is_pid_alive(data.get("pid"), data.get("updated_at")):
+                    continue
+                ext_tasks = data.get("tasks") or {}
+                for tid, info in ext_tasks.items():
+                    if not cancel_all and tid != target_id:
+                        continue
+                    if not isinstance(info, dict):
+                        continue
+                    status = str(info.get("status") or "").strip().lower()
+                    if status in _BACKUP_TERMINAL_STATUSES:
+                        continue
+                    try:
+                        os.makedirs(_BACKUP_IPC_DIR, exist_ok=True)
+                        with open(os.path.join(_BACKUP_IPC_DIR, f"cancel_{tid}"), "w", encoding="utf-8") as cf:
+                            cf.write("1")
+                        if tid not in cancelled_ids:
+                            cancelled_ids.append(tid)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
 
     if abort_transfer_needed:
         try:
@@ -2038,7 +2199,8 @@ def _restore_backup_file_groups(repo_name: str, token: str, sorted_files: list, 
 
         def _download_worker(repo_file, _ev=cancel_event, _tid=task_id):
             nonlocal group_completed, restored_files, restart_required
-            if _ev.is_set():
+            if _ev.is_set() or _is_external_task_cancelled(_tid):
+                _ev.set()
                 return
             try:
                 cached_file = hf_hub_download(
@@ -2046,7 +2208,8 @@ def _restore_backup_file_groups(repo_name: str, token: str, sorted_files: list, 
                     filename=repo_file,
                     token=token
                 )
-                if _ev.is_set():
+                if _ev.is_set() or _is_external_task_cancelled(_tid):
+                    _ev.set()
                     return
                 _copy_repo_file_to_target(cached_file, repo_file, target_dir, token)
                 with group_lock:

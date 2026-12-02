@@ -19,8 +19,6 @@ const HUGGINGFACE_YELLOW_ICON = new URL("./assets/hf-logo.png", import.meta.url)
 const DEFAULT_ICON_URL = new URL("./assets/hf-logo-pirate.png", import.meta.url).toString();
 const CHEVRON_SVG_URL =
     "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E";
-const SPINNER_SVG_URL =
-    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='%23e5e7eb'%3E%3Ccircle cx='12' cy='3' r='2'/%3E%3Ccircle cx='18.36' cy='5.64' r='1.85' opacity='.88'/%3E%3Ccircle cx='21' cy='12' r='1.7' opacity='.76'/%3E%3Ccircle cx='18.36' cy='18.36' r='1.55' opacity='.64'/%3E%3Ccircle cx='12' cy='21' r='1.4' opacity='.52'/%3E%3Ccircle cx='5.64' cy='18.36' r='1.25' opacity='.4'/%3E%3Ccircle cx='3' cy='12' r='1.15' opacity='.28'/%3E%3Ccircle cx='5.64' cy='5.64' r='1.05' opacity='.18'/%3E%3C/svg%3E";
 
 const getActions = () => {
     if (typeof window === "undefined") return {};
@@ -68,10 +66,6 @@ const ensureButtonStyles = () => {
     const style = document.createElement("style");
     style.id = BUTTON_STYLE_ID;
     style.textContent = `
-        @keyframes hf-dl-top-spin {
-            from { transform: rotate(0deg); }
-            to { transform: rotate(360deg); }
-        }
         html[data-hf-dl-button-style="disabled"] button.${TRIGGER_CLASS}.${TRIGGER_CLASS} {
             display: none;
         }
@@ -120,8 +114,13 @@ const ensureButtonStyles = () => {
             background-image: url("${HUGGINGFACE_YELLOW_ICON}");
         }
         html[data-hf-dl-minimized-spinner="1"] button.${TRIGGER_CLASS}.${TRIGGER_CLASS} > i.${ICON_CLASS} {
-            background-image: url("${SPINNER_SVG_URL}");
-            animation: hf-dl-top-spin 1s linear infinite;
+            background-image: none;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 14px;
+            line-height: 1;
+            color: var(--foreground, #ffffff);
         }
         button.${TRIGGER_CLASS}.${TRIGGER_CLASS}::after {
             content: "";
@@ -152,6 +151,16 @@ const getBackupPanelState = () => {
     return window?.hfDownloader?.backupPanelState || null;
 };
 
+const syncButtonSpinnerIcon = (showSpinner) => {
+    if (typeof document === "undefined") return;
+    const icons = document.querySelectorAll(`button.${TRIGGER_CLASS} > i.${ICON_CLASS}`);
+    for (const iconEl of icons) {
+        iconEl.classList.toggle("pi", showSpinner);
+        iconEl.classList.toggle("pi-spinner-dotted", showSpinner);
+        iconEl.classList.toggle("pi-spin", showSpinner);
+    }
+};
+
 const applyTopButtonState = () => {
     if (typeof document === "undefined") return;
     const dlState = getPanelState() || {};
@@ -165,6 +174,7 @@ const applyTopButtonState = () => {
     } else {
         delete document.documentElement.dataset.hfDlMinimizedSpinner;
     }
+    syncButtonSpinnerIcon(showSpinner);
 };
 
 const getTopMenuButtonStyle = () => {
@@ -383,6 +393,8 @@ app.registerExtension({
         ensureButtonStyles();
         applyTopMenuStyleAttr();
         applyTopButtonState();
+        setTimeout(applyTopButtonState, 500);
+        setTimeout(applyTopButtonState, 1500);
 
         const settingsUi = app?.ui?.settings;
         if (settingsUi?.addEventListener) {
