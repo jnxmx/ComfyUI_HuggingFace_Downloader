@@ -127,19 +127,20 @@ def _prune_old_backup_tasks_locked(now: float) -> None:
             pass
 
 
-def _register_backup_task(kind: str, folder: str, repo_name: str, total_files: int = 0) -> tuple[str, threading.Event]:
+def _register_backup_task(kind: str, folder: str, repo_name: str, total_files: int = 0, display_name: str = "") -> tuple[str, threading.Event]:
     now = time.time()
     prefix = "up" if kind == "backup_upload" else "dl"
     task_id = f"bkp_{prefix}_{int(now * 1000)}_{uuid.uuid4().hex[:6]}"
     ev = threading.Event()
     folder_label = str(folder or "").strip().replace("\\", "/") or "backup"
+    display_label = str(display_name or "").strip() or folder_label
     with _backup_tasks_lock:
         _prune_old_backup_tasks_locked(now)
         _backup_tasks[task_id] = {
             "id": task_id,
             "kind": kind,
             "folder": folder_label,
-            "display_name": folder_label,
+            "display_name": display_label,
             "repo_name": str(repo_name or "").strip(),
             "status": "queued",
             "phase": "queued",
@@ -155,6 +156,48 @@ def _register_backup_task(kind: str, folder: str, repo_name: str, total_files: i
         _persist_process_backup_tasks_locked()
     _notify_backup_status_change(force=True)
     return task_id, ev
+
+
+def _register_or_reuse_backup_folder_task(
+    kind: str,
+    folder: str,
+    repo_name: str,
+    add_files: int = 0,
+) -> tuple[str, threading.Event, int, int]:
+    """Reuse an existing task for the same (kind, folder, repo_name) in this process if present."""
+    now = time.time()
+    folder_label = str(folder or "").strip().replace("\\", "/") or "backup"
+    repo_clean = str(repo_name or "").strip()
+    add_count = max(0, int(add_files or 0))
+    with _backup_tasks_lock:
+        _prune_old_backup_tasks_locked(now)
+        for existing_id, info in _backup_tasks.items():
+            if (
+                info.get("kind") == kind
+                and info.get("folder") == folder_label
+                and info.get("repo_name") == repo_clean
+            ):
+                ev = _backup_cancel_events.get(existing_id)
+                if ev is None:
+                    ev = threading.Event()
+                    _backup_cancel_events[existing_id] = ev
+                base_completed = int(info.get("completed_files") or 0)
+                new_total = int(info.get("total_files") or 0) + add_count
+                status = str(info.get("status") or "").strip().lower()
+                if status in ("cancelled", "cancelling") or _is_external_task_cancelled(existing_id):
+                    ev.set()
+                    return existing_id, ev, base_completed, new_total
+                info["total_files"] = new_total
+                info["status"] = "queued"
+                info["phase"] = "queued"
+                info["finished_at"] = None
+                info["updated_at"] = now
+                _persist_process_backup_tasks_locked()
+                _notify_backup_status_change(force=True)
+                return existing_id, ev, base_completed, new_total
+
+    tid, ev = _register_backup_task(kind, folder_label, repo_clean, total_files=add_count)
+    return tid, ev, 0, add_count
 
 
 def _update_backup_task(task_id: str, fields: dict) -> None:
@@ -2164,19 +2207,19 @@ def _restore_backup_file_groups(repo_name: str, token: str, sorted_files: list, 
 
     registered_groups = []
     for group_name, group_list in grouped_files.items():
-        task_id, cancel_event = _register_backup_task(
+        task_id, cancel_event, base_completed, cumulative_total = _register_or_reuse_backup_folder_task(
             "backup_download",
             group_name,
             repo_name,
-            total_files=len(group_list),
+            add_files=len(group_list),
         )
-        registered_groups.append((group_name, group_list, task_id, cancel_event))
+        registered_groups.append((group_name, group_list, task_id, cancel_event, base_completed, cumulative_total))
 
     restored_files = 0
     restart_required = False
     max_workers = min(16, max(4, os.cpu_count() or 4))
 
-    for group_name, group_list, task_id, cancel_event in registered_groups:
+    for group_name, group_list, task_id, cancel_event, base_completed, cumulative_total in registered_groups:
         if cancel_event.is_set():
             _update_backup_task(task_id, {
                 "status": "cancelled",
@@ -2197,7 +2240,7 @@ def _restore_backup_file_groups(repo_name: str, token: str, sorted_files: list, 
 
         print(f"[restore] Downloading {group_total} file(s) for '{group_name}' from backup '{repo_name}'...")
 
-        def _download_worker(repo_file, _ev=cancel_event, _tid=task_id):
+        def _download_worker(repo_file, _ev=cancel_event, _tid=task_id, _base=base_completed, _cum_tot=cumulative_total):
             nonlocal group_completed, restored_files, restart_required
             if _ev.is_set() or _is_external_task_cancelled(_tid):
                 _ev.set()
@@ -2219,8 +2262,8 @@ def _restore_backup_file_groups(repo_name: str, token: str, sorted_files: list, 
                     if repo_file.startswith("ComfyUI/custom_nodes/"):
                         restart_required = True
                 _update_backup_task(_tid, {
-                    "completed_files": cur,
-                    "total_files": group_total,
+                    "completed_files": _base + cur,
+                    "total_files": _cum_tot,
                 })
                 print(f"[restore] [{group_name}] [{cur}/{group_total}] {repo_file}")
             except Exception as e:
@@ -2239,7 +2282,7 @@ def _restore_backup_file_groups(repo_name: str, token: str, sorted_files: list, 
                 "phase": "cancelled",
                 "finished_at": time.time(),
             })
-        elif group_errors and group_completed == 0:
+        elif group_errors and (base_completed + group_completed) == 0:
             _update_backup_task(task_id, {
                 "status": "failed",
                 "phase": "failed",
@@ -2250,7 +2293,7 @@ def _restore_backup_file_groups(repo_name: str, token: str, sorted_files: list, 
             _update_backup_task(task_id, {
                 "status": "completed",
                 "phase": "completed",
-                "completed_files": group_completed,
+                "completed_files": base_completed + group_completed,
                 "finished_at": time.time(),
             })
 

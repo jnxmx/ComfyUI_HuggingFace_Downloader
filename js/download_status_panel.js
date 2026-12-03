@@ -1284,7 +1284,7 @@ app.registerExtension({
                 if (info.status === "downloading") {
                     const tot = info.total_files || 0;
                     const done = info.completed_files || 0;
-                    if (tot > 0) {
+                    if (tot > 0 && done > 0) {
                         pct = Math.min(100, Math.max(4, (done / tot) * 100));
                     } else {
                         indeterminate = true;
@@ -1605,7 +1605,7 @@ app.registerExtension({
                 (entry) => !ACTIVE_NON_TERMINAL_STATUSES.has(entry.status) && entry.status !== "failed"
             );
 
-            const showClearFinished = hasClearableFinished;
+            const showClearFinished = !hasFailed && hasClearableFinished;
             const showDismissAll = hasNonActive && (hasFailed || !hasClearableFinished);
 
             if (clearFinishedBtn) {
