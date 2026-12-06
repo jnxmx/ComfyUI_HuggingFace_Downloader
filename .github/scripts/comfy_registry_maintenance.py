@@ -11,9 +11,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
-import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,9 +24,38 @@ REGISTRY_BACKEND_REPO = "Comfy-Org/registry-backend"
 USER_AGENT = "ComfyUI_HuggingFace_Downloader-Registry-Maintenance/1.0"
 
 
+def _parse_pyproject_regex(raw_text: str) -> dict:
+    def _find_key(key: str) -> str:
+        match = re.search(rf'^\s*{re.escape(key)}\s*=\s*["\']([^"\']+)["\']', raw_text, re.MULTILINE)
+        return match.group(1).strip() if match else ""
+
+    return {
+        "project": {
+            "name": _find_key("name"),
+            "version": _find_key("version"),
+            "urls": {"Repository": _find_key("Repository")},
+        },
+        "tool": {
+            "comfy": {
+                "PublisherId": _find_key("PublisherId"),
+            }
+        },
+    }
+
+
+def _load_toml_dict(pyproject_path: Path) -> dict:
+    for mod_name in ("tomllib", "tomli"):
+        try:
+            mod = __import__(mod_name)
+            with pyproject_path.open("rb") as f:
+                return mod.load(f)
+        except ImportError:
+            continue
+    return _parse_pyproject_regex(pyproject_path.read_text(encoding="utf-8"))
+
+
 def load_project_meta(pyproject_path: Path) -> dict[str, str]:
-    with pyproject_path.open("rb") as f:
-        data = tomllib.load(f)
+    data = _load_toml_dict(pyproject_path)
     project = data.get("project", {}) or {}
     urls = project.get("urls", {}) or {}
     comfy = (data.get("tool", {}) or {}).get("comfy", {}) or {}
@@ -81,6 +110,8 @@ def _http_json(
         except Exception:
             parsed = raw
         return exc.code, parsed
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return 0, str(exc)
 
 
 def fetch_node_versions(node_id: str) -> list[dict]:
