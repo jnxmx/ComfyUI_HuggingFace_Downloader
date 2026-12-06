@@ -4289,6 +4289,31 @@ app.registerExtension({
             return hfAccessCheckCache;
         };
 
+        const isInvalidTokenAccessInfo = (access) =>
+            Boolean(access && (access.invalid_token || access.error_code === "hf_invalid_token"));
+
+        const canOpenComfySettingsDialog = () =>
+            Boolean(
+                typeof app?.extensionManager?.dialog?.showSettingsDialog === "function" ||
+                typeof app?.ui?.settings?.show === "function"
+            );
+
+        const openComfySettingsDialog = () => {
+            try {
+                if (typeof app?.extensionManager?.dialog?.showSettingsDialog === "function") {
+                    app.extensionManager.dialog.showSettingsDialog();
+                    return true;
+                }
+            } catch (_) {}
+            try {
+                if (typeof app?.ui?.settings?.show === "function") {
+                    app.ui.settings.show();
+                    return true;
+                }
+            } catch (_) {}
+            return false;
+        };
+
         const ensureGatedAccessStyles = () => {
             if (typeof document === "undefined" || document.getElementById("hf-gated-access-styles")) {
                 return;
@@ -4900,12 +4925,22 @@ app.registerExtension({
             const rowFolderPickers = [];
             let cleanupOverlayMount = () => {};
             let dialogFocusHandler = null;
+            let dialogTokenChangedHandler = null;
+            let dialogTokenChangedTimer = null;
             let dialogAccessCheckTimer = null;
             const cleanupUi = () => {
                 stopLoaderWatcher();
                 if (dialogFocusHandler) {
                     window.removeEventListener("focus", dialogFocusHandler);
                     dialogFocusHandler = null;
+                }
+                if (dialogTokenChangedHandler) {
+                    window.removeEventListener("hfDownloader:tokenChanged", dialogTokenChangedHandler);
+                    dialogTokenChangedHandler = null;
+                }
+                if (dialogTokenChangedTimer) {
+                    clearTimeout(dialogTokenChangedTimer);
+                    dialogTokenChangedTimer = null;
                 }
                 if (dialogAccessCheckTimer) {
                     clearTimeout(dialogAccessCheckTimer);
@@ -5127,6 +5162,7 @@ app.registerExtension({
                     gatedBanner.replaceChildren();
                     return;
                 }
+                const anyInvalidToken = lockedRows.some((r) => isInvalidTokenAccessInfo(r.gatedInfo));
                 const anyNeedsToken = lockedRows.some((r) => r.gatedInfo?.needs_token);
                 const uniqueRepos = new Map();
                 for (const r of lockedRows) {
@@ -5147,15 +5183,31 @@ app.registerExtension({
                 const textEl = document.createElement("span");
                 textEl.className = "hf-gated-banner-text";
                 const noun = lockedRows.length === 1 ? "1 model is gated" : `${lockedRows.length} models are gated`;
-                textEl.textContent = anyNeedsToken
-                    ? `${noun} — add your HF token in Settings and accept the license.`
-                    : `${noun} — accept the license on Hugging Face, then re-check.`;
+                textEl.textContent = anyInvalidToken
+                    ? `${noun} — your Hugging Face token is invalid or expired. Update it in Settings, then re-check.`
+                    : anyNeedsToken
+                        ? `${noun} — add your HF token in Settings and accept the license.`
+                        : `${noun} — accept the license on Hugging Face (and ensure your token has gated repo access), then re-check.`;
                 topRow.appendChild(lockIcon);
                 topRow.appendChild(textEl);
                 gatedBanner.appendChild(topRow);
 
                 const actionsRow = document.createElement("div");
                 actionsRow.className = "hf-gated-banner-actions";
+                if ((anyInvalidToken || anyNeedsToken) && canOpenComfySettingsDialog()) {
+                    const settingsBtn = document.createElement("button");
+                    settingsBtn.type = "button";
+                    settingsBtn.className = "hf-gated-pill-btn";
+                    settingsBtn.setAttribute("data-testid", "hf-gated-open-settings-btn");
+                    settingsBtn.title = "Open ComfyUI Settings to update your Hugging Face token";
+                    settingsBtn.innerHTML = `<i class="icon-[lucide--settings] size-3 shrink-0" aria-hidden="true"></i><span>Open Settings</span>`;
+                    settingsBtn.onclick = (event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        openComfySettingsDialog();
+                    };
+                    actionsRow.appendChild(settingsBtn);
+                }
                 if (uniqueRepos.size > 0 && uniqueRepos.size <= 2) {
                     for (const [repoId, repoUrl] of uniqueRepos.entries()) {
                         const linkBtn = document.createElement("a");
@@ -5208,11 +5260,23 @@ app.registerExtension({
                     downloadBtn.title = "";
                     downloadBtnLabel.textContent = "Select models to download";
                 } else if (lockedChecked.length > 0) {
+                    const anyInvalidToken = lockedChecked.some((r) => isInvalidTokenAccessInfo(r.gatedInfo));
+                    const anyNeedsToken = lockedChecked.some((r) => r.gatedInfo?.needs_token);
                     downloadBtn.disabled = true;
-                    downloadBtn.title = "Accept the model license on Hugging Face (click the lock icon) and click Re-check";
-                    downloadBtnLabel.textContent = lockedChecked.length === 1
-                        ? "Accept license for 1 gated model"
-                        : `Accept license for ${lockedChecked.length} gated models`;
+                    if (anyInvalidToken) {
+                        downloadBtn.title = "Your Hugging Face token is invalid or expired — update it in Settings and click Re-check";
+                        downloadBtnLabel.textContent = "Update invalid HF token in Settings";
+                    } else if (anyNeedsToken) {
+                        downloadBtn.title = "Add your Hugging Face token in Settings, accept the license, and click Re-check";
+                        downloadBtnLabel.textContent = lockedChecked.length === 1
+                            ? "Add HF token for 1 gated model"
+                            : `Add HF token for ${lockedChecked.length} gated models`;
+                    } else {
+                        downloadBtn.title = "Accept the model license on Hugging Face (click the lock icon) and click Re-check";
+                        downloadBtnLabel.textContent = lockedChecked.length === 1
+                            ? "Accept license for 1 gated model"
+                            : `Accept license for ${lockedChecked.length} gated models`;
+                    }
                 } else if (missingFolderChecked.length > 0) {
                     downloadBtn.disabled = true;
                     downloadBtn.title = "Select a target folder for all checked models before downloading";
@@ -5887,9 +5951,19 @@ app.registerExtension({
                     if (row.lockBtn) {
                         if (locked && access?.repo_url) {
                             row.lockBtn.href = access.repo_url;
-                            row.lockBtn.title = access.repo_id
-                                ? `Gated model (${access.repo_id}) — click to accept license on Hugging Face`
-                                : "Gated model — click to accept license on Hugging Face";
+                            if (isInvalidTokenAccessInfo(access)) {
+                                row.lockBtn.title = access.repo_id
+                                    ? `Invalid or expired Hugging Face token (${access.repo_id}) — update it in Settings, then re-check`
+                                    : "Invalid or expired Hugging Face token — update it in Settings, then re-check";
+                            } else if (access.needs_token) {
+                                row.lockBtn.title = access.repo_id
+                                    ? `Gated model (${access.repo_id}) — add your HF token in Settings and click to accept license on Hugging Face`
+                                    : "Gated model — add your HF token in Settings and click to accept license on Hugging Face";
+                            } else {
+                                row.lockBtn.title = access.repo_id
+                                    ? `Gated model (${access.repo_id}) — click to accept license on Hugging Face`
+                                    : "Gated model — click to accept license on Hugging Face";
+                            }
                             row.lockBtn.style.display = "inline-flex";
                         } else {
                             row.lockBtn.removeAttribute("href");
@@ -5912,6 +5986,21 @@ app.registerExtension({
                 void runDialogAccessCheck({ forceRefresh: true });
             };
             window.addEventListener("focus", dialogFocusHandler);
+
+            dialogTokenChangedHandler = () => {
+                if (!dlg.isConnected) return;
+                hfAccessCheckCache.clear();
+                if (dialogTokenChangedTimer) {
+                    clearTimeout(dialogTokenChangedTimer);
+                }
+                dialogTokenChangedTimer = setTimeout(() => {
+                    dialogTokenChangedTimer = null;
+                    if (!dlg.isConnected) return;
+                    void runDialogAccessCheck({ forceRefresh: true });
+                }, 250);
+            };
+            window.addEventListener("hfDownloader:tokenChanged", dialogTokenChangedHandler);
+
             void runDialogAccessCheck({ forceRefresh: false });
 
             let currentBaseSummaryText = summaryInline.textContent;
@@ -7187,13 +7276,18 @@ app.registerExtension({
                     );
                 }
                 injectNativeSidebarMissingModelButtonsSync(cachedNativeMissingCandidates);
+                const invalidToken = lockedItems.some((item) =>
+                    isInvalidTokenAccessInfo(getCachedHfAccessForUrl(item.url))
+                );
                 const needsToken = lockedItems.some((item) => getCachedHfAccessForUrl(item.url)?.needs_token);
                 showToast({
                     severity: "warn",
-                    summary: "License required",
-                    detail: needsToken
-                        ? "Gated model — add your HF token in Settings and accept the license."
-                        : "Gated model — accept the license on Hugging Face, then retry.",
+                    summary: invalidToken ? "Invalid Hugging Face token" : "License required",
+                    detail: invalidToken
+                        ? "Your Hugging Face token is invalid or expired — update it in Settings, then retry."
+                        : needsToken
+                            ? "Gated model — add your HF token in Settings and accept the license."
+                            : "Gated model — accept the license on Hugging Face, then retry.",
                     life: 4500,
                 });
                 return;
@@ -7574,6 +7668,8 @@ app.registerExtension({
                 const containerQueueItems = [];
                 const seenQueueKeys = new Set();
                 let lockedRowCount = 0;
+                let invalidTokenRowCount = 0;
+                let needsTokenRowCount = 0;
                 const rows = getDirectNativeMissingModelRows(rowsContainer);
                 rows.forEach((rowEl, idx) => {
                     const { candidate, rowLabel, rowFolderHint } = matchCandidateForNativeRow(
@@ -7659,7 +7755,13 @@ app.registerExtension({
                     splitGroup._hfNativeDownloadBtn = nativeDownloadBtn || null;
 
                     const { locked: rowLocked, access: rowAccess } = isNativeRowLocked(rowEl, queueItem);
-                    if (rowLocked) lockedRowCount += 1;
+                    const rowInvalidToken = isInvalidTokenAccessInfo(rowAccess);
+                    const rowNeedsToken = Boolean(rowAccess?.needs_token);
+                    if (rowLocked) {
+                        lockedRowCount += 1;
+                        if (rowInvalidToken) invalidTokenRowCount += 1;
+                        if (rowNeedsToken) needsTokenRowCount += 1;
+                    }
                     const mainEl = splitGroup.querySelector('[data-testid="hf-download-to-comfy"]');
                     const defaultRowTitle = `Download ${queueItem.filename} to ComfyUI (models/${queueItem.folder})`;
 
@@ -7669,7 +7771,11 @@ app.registerExtension({
                         }
                         if (mainEl) {
                             if (!mainEl.disabled) mainEl.disabled = true;
-                            const lockTitle = "Accept license on Hugging Face first";
+                            const lockTitle = rowInvalidToken
+                                ? "Your Hugging Face token is invalid or expired — update it in Settings first"
+                                : rowNeedsToken
+                                    ? "Add your Hugging Face token in Settings and accept the license first"
+                                    : "Accept license on Hugging Face first";
                             if (mainEl.title !== lockTitle) mainEl.title = lockTitle;
                         }
                         const nativeHasLock = hasNativeRowLockIndicator(rowEl);
@@ -7685,9 +7791,17 @@ app.registerExtension({
                             if (rowLockBtn.getAttribute("href") !== rowAccess.repo_url) {
                                 rowLockBtn.href = rowAccess.repo_url;
                             }
-                            const lockLinkTitle = rowAccess.repo_id
-                                ? `Accept license for ${rowAccess.repo_id} on Hugging Face`
-                                : "Accept license on Hugging Face";
+                            const lockLinkTitle = rowInvalidToken
+                                ? (rowAccess.repo_id
+                                    ? `Invalid or expired HF token (${rowAccess.repo_id}) — update it in Settings`
+                                    : "Invalid or expired HF token — update it in Settings")
+                                : rowNeedsToken
+                                    ? (rowAccess.repo_id
+                                        ? `Add HF token in Settings and accept license for ${rowAccess.repo_id}`
+                                        : "Add HF token in Settings and accept license on Hugging Face")
+                                    : (rowAccess.repo_id
+                                        ? `Accept license for ${rowAccess.repo_id} on Hugging Face`
+                                        : "Accept license on Hugging Face");
                             if (rowLockBtn.title !== lockLinkTitle) {
                                 rowLockBtn.title = lockLinkTitle;
                             }
@@ -7836,7 +7950,11 @@ app.registerExtension({
                     }
                     if (allMainEl) {
                         if (!allMainEl.disabled) allMainEl.disabled = true;
-                        const allLockTitle = "Accept license for locked models on Hugging Face first";
+                        const allLockTitle = invalidTokenRowCount > 0
+                            ? "Your Hugging Face token is invalid or expired — update it in Settings first"
+                            : needsTokenRowCount > 0
+                                ? "Add your Hugging Face token in Settings and accept the license first"
+                                : "Accept license for locked models on Hugging Face first";
                         if (allMainEl.title !== allLockTitle) allMainEl.title = allLockTitle;
                     }
                     if (!recheckBar) {
@@ -7880,9 +7998,13 @@ app.registerExtension({
                         recheckBar.appendChild(recheckBtn);
                     }
                     const msgSpan = recheckBar.querySelector("[data-hf-gated-msg]");
-                    const nextMsg = lockedRowCount === 1
-                        ? "Accept license for 1 locked model, then re-check."
-                        : `Accept license for ${lockedRowCount} locked models, then re-check.`;
+                    const nextMsg = invalidTokenRowCount > 0
+                        ? "HF token is invalid/expired — update in Settings, then re-check."
+                        : needsTokenRowCount > 0
+                            ? "Add HF token in Settings & accept license, then re-check."
+                            : (lockedRowCount === 1
+                                ? "Accept license for 1 locked model, then re-check."
+                                : `Accept license for ${lockedRowCount} locked models, then re-check.`);
                     if (msgSpan && msgSpan.textContent !== nextMsg) {
                         msgSpan.textContent = nextMsg;
                     }
@@ -7920,6 +8042,30 @@ app.registerExtension({
                 });
             }
         };
+
+        let nativeSidebarTokenChangedListenerAttached = false;
+        let nativeSidebarTokenChangedTimer = null;
+        if (typeof window !== "undefined" && !nativeSidebarTokenChangedListenerAttached) {
+            nativeSidebarTokenChangedListenerAttached = true;
+            window.addEventListener("hfDownloader:tokenChanged", () => {
+                hfAccessCheckCache.clear();
+                const splitEls = Array.from(document.querySelectorAll('[data-testid="hf-download-split"]'));
+                if (!splitEls.length) return;
+                if (nativeSidebarTokenChangedTimer) {
+                    clearTimeout(nativeSidebarTokenChangedTimer);
+                }
+                nativeSidebarTokenChangedTimer = setTimeout(() => {
+                    nativeSidebarTokenChangedTimer = null;
+                    const urls = Array.from(document.querySelectorAll('[data-testid="hf-download-split"]'))
+                        .map((el) => el?._hfQueueItem?.url)
+                        .filter(Boolean);
+                    if (!urls.length) return;
+                    void checkHfAccessForUrls(urls, { forceRefresh: true }).then(() => {
+                        injectNativeSidebarMissingModelButtonsSync(cachedNativeMissingCandidates);
+                    });
+                }, 250);
+            });
+        }
 
         const injectNativeSidebarMissingModelButtons = () => {
             const hasSidebar = Boolean(

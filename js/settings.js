@@ -10,6 +10,11 @@ app.registerExtension({
       type: "text",
       defaultValue: "",
       tooltip: "Enter your Hugging Face token to enable downloads from gated repos.",
+      onChange: () => {
+        try {
+          window.dispatchEvent(new CustomEvent("hfDownloader:tokenChanged"));
+        } catch (_) {}
+      },
     },
     {
       id: "downloader.civitai_api_key",

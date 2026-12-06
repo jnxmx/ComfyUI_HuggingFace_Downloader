@@ -785,6 +785,24 @@ def _classify_download_failure(item: dict, error_message: str) -> dict:
         "403",
     )
     is_hf_related = bool(repo_id) or "huggingface.co" in lowered or _is_supported_hf_link(str(item.get("url") or ""))
+    is_401_auth = any(
+        m in lowered
+        for m in ("invalid or expired", "invalid user token", "invalid credentials", "please log in", "401")
+    )
+    if is_hf_related and is_401_auth and (
+        bool(get_token()) or "invalid or expired" in lowered or "invalid user token" in lowered
+    ):
+        result.update(
+            {
+                "error_code": "hf_invalid_token",
+                "action_hint": "check_hf_token",
+                "needs_token": True,
+                "invalid_token": True,
+                "action_message": "Your Hugging Face token is invalid or expired — update it in Settings, then retry.",
+            }
+        )
+        return result
+
     if is_hf_related and any(marker in lowered for marker in gated_markers):
         needs_token = (
             "add your hugging face token" in lowered
@@ -801,6 +819,7 @@ def _classify_download_failure(item: dict, error_message: str) -> dict:
                 "error_code": "gated_repo",
                 "action_hint": "accept_model_agreement",
                 "needs_token": needs_token,
+                "invalid_token": False,
                 "action_message": action_message,
             }
         )
@@ -811,6 +830,8 @@ def _classify_download_failure(item: dict, error_message: str) -> dict:
             {
                 "error_code": "hf_auth",
                 "action_hint": "check_hf_token",
+                "needs_token": True,
+                "invalid_token": False,
                 "action_message": "Check Hugging Face token, then retry download.",
             }
         )
@@ -2580,6 +2601,7 @@ def _download_worker():
                     target_filename=item.get("target_filename"),
                     status_cb=status_cb,
                     cancel_check=lambda: _should_stop_download(download_id),
+                    pause_check=lambda: _is_pause_requested(download_id) and not _is_cancel_requested(download_id),
                 )
                 if _is_pause_requested(download_id) and not _is_cancel_requested(download_id):
                     _mark_download_paused(download_id, item)
@@ -2625,6 +2647,7 @@ def _download_worker():
                     target_filename=item.get("target_filename"),
                     status_cb=status_cb,
                     cancel_check=lambda: _should_stop_download(download_id),
+                    pause_check=lambda: _is_pause_requested(download_id) and not _is_cancel_requested(download_id),
                 )
                 if _is_pause_requested(download_id) and not _is_cancel_requested(download_id):
                     _mark_download_paused(download_id, item)
@@ -3810,6 +3833,7 @@ def setup(app_or_server):
                             "accessible": True,
                             "gated": False,
                             "needs_token": False,
+                            "invalid_token": False,
                             "status": "unknown",
                         }
 
@@ -3828,6 +3852,7 @@ def setup(app_or_server):
                     "accessible": True,
                     "gated": False,
                     "needs_token": False,
+                    "invalid_token": False,
                     "status": "ok" if not repo_name else "unknown",
                 })
 

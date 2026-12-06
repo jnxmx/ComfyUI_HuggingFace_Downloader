@@ -19,7 +19,14 @@ jobs:
         with:
           submodules: true
       - name: Publish Custom Node
+        id: publish
         uses: Comfy-Org/publish-node-action@main
         with:
           ## Add your own personal access token to your Github Repository secrets and reference it here.
           personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
+      - name: Clean up previous flagged versions & request unflag if needed
+        if: always() && (steps.publish.outcome == 'success' || github.event_name == 'workflow_dispatch')
+        env:
+          REGISTRY_ACCESS_TOKEN: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
+          REGISTRY_ISSUE_TOKEN: ${{ secrets.REGISTRY_ISSUE_TOKEN }}
+        run: python3 .github/scripts/comfy_registry_maintenance.py --delete-old-flagged --request-unflag

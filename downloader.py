@@ -364,6 +364,12 @@ def _get_candidate_settings_paths() -> list[str]:
     candidates = []
     try:
         import folder_paths
+        get_user_dir = getattr(folder_paths, "get_user_directory", None)
+        if callable(get_user_dir):
+            user_dir = get_user_dir()
+            if user_dir:
+                candidates.append(os.path.join(user_dir, "default", "comfy.settings.json"))
+                candidates.append(os.path.join(user_dir, "comfy.settings.json"))
         base_path = getattr(folder_paths, "base_path", None)
         if base_path:
             candidates.append(os.path.join(base_path, "user", "default", "comfy.settings.json"))
@@ -412,12 +418,18 @@ def _load_comfy_settings_dict() -> dict:
 
 def get_token():
     """
-    Load the Hugging Face token from comfy.settings.json or environment variables.
+    Load the Hugging Face token from comfy.settings.json, environment variables, or huggingface_hub cache.
     """
     settings = _load_comfy_settings_dict()
-    token = settings.get("downloader.hf_token", "").strip()
+    token = str(settings.get("downloader.hf_token", "") or "").strip()
     if not token:  # Fallback to HF_TOKEN environment variable
-        token = os.getenv("HF_TOKEN", "").strip()
+        token = str(os.getenv("HF_TOKEN", "") or "").strip()
+    if not token:  # Fallback to huggingface_hub cached CLI login token
+        try:
+            from huggingface_hub import get_token as hf_hub_get_token  # type: ignore
+            token = str(hf_hub_get_token() or "").strip()
+        except Exception:
+            token = ""
     return token if token else None
 
 
@@ -519,6 +531,7 @@ def check_hf_repo_access(
             "accessible": True,
             "gated": False,
             "needs_token": False,
+            "invalid_token": False,
             "status": "ok",
         }
 
@@ -545,8 +558,21 @@ def check_hf_repo_access(
             "accessible": False,
             "gated": True,
             "needs_token": bool(needs_tok),
+            "invalid_token": False,
             "error_code": "gated_repo",
             "status": "gated",
+        }
+
+    def _invalid_token_result() -> dict:
+        return {
+            "repo_id": clean_repo,
+            "repo_url": repo_url,
+            "accessible": False,
+            "gated": True,
+            "needs_token": True,
+            "invalid_token": True,
+            "error_code": "hf_invalid_token",
+            "status": "invalid_token",
         }
 
     def _ok_result() -> dict:
@@ -556,6 +582,7 @@ def check_hf_repo_access(
             "accessible": True,
             "gated": False,
             "needs_token": False,
+            "invalid_token": False,
             "status": "ok",
         }
 
@@ -566,8 +593,20 @@ def check_hf_repo_access(
             "accessible": True,
             "gated": False,
             "needs_token": False,
+            "invalid_token": False,
             "status": "unknown",
         }
+
+    def _is_auth_401(err: Exception) -> bool:
+        status_code = getattr(getattr(err, "response", None), "status_code", None)
+        lower = str(err or "").lower()
+        return (
+            status_code == 401
+            or "401" in lower
+            or "invalid credentials" in lower
+            or "invalid user token" in lower
+            or "please log in" in lower
+        )
 
     api = HfApi()
     result: dict
@@ -575,20 +614,22 @@ def check_hf_repo_access(
         api.auth_check(clean_repo, token=token_str if token_str else None)
         result = _ok_result()
     except Exception as exc:
+        is_401 = _is_auth_401(exc)
         if GatedRepoError is not None and isinstance(exc, GatedRepoError):
-            result = _gated_result(not bool(token_str))
+            if is_401:
+                result = _invalid_token_result() if token_str else _gated_result(True)
+            else:
+                result = _gated_result(False)
         else:
             err_lower = str(exc or "").lower()
             resp_status = getattr(getattr(exc, "response", None), "status_code", None)
-            if resp_status == 403 or any(marker in err_lower for marker in _GATED_ACCESS_ERROR_MARKERS):
-                result = _gated_result(not bool(token_str))
-            elif (resp_status == 401 or "401" in err_lower or "invalid credentials" in err_lower) and token_str:
+            if is_401 and token_str:
                 try:
                     api.auth_check(clean_repo, token=False)
                     result = _ok_result()
                 except Exception as exc2:
                     if GatedRepoError is not None and isinstance(exc2, GatedRepoError):
-                        result = _gated_result(True)
+                        result = _invalid_token_result()
                     else:
                         err2_lower = str(exc2 or "").lower()
                         resp2_status = getattr(getattr(exc2, "response", None), "status_code", None)
@@ -598,10 +639,12 @@ def check_hf_repo_access(
                             or "403" in err2_lower
                             or any(marker in err2_lower for marker in _GATED_ACCESS_ERROR_MARKERS)
                         ):
-                            result = _gated_result(True)
+                            result = _invalid_token_result()
                         else:
                             result = _unknown_result()
-            elif resp_status == 401 or "401" in err_lower or "invalid credentials" in err_lower:
+            elif resp_status == 403 or any(marker in err_lower for marker in _GATED_ACCESS_ERROR_MARKERS):
+                result = _gated_result(not bool(token_str))
+            elif is_401:
                 result = _gated_result(True)
             else:
                 result = _unknown_result()
@@ -618,6 +661,24 @@ def format_download_error(e: Exception | str, repo_name: str = "", token: Option
     raw_error_lower = raw_error.lower()
     clean_repo = str(repo_name or "").strip()
     repo_url = f"https://huggingface.co/{clean_repo}" if clean_repo else "https://huggingface.co"
+
+    is_auth_401 = any(
+        m in raw_error_lower
+        for m in ("invalid credentials", "invalid user token", "please log in", "401")
+    )
+
+    if is_auth_401 and token:
+        if clean_repo:
+            return (
+                f"Your Hugging Face token is invalid or expired (repository '{clean_repo}').\n"
+                "Please update your Hugging Face token in ComfyUI Settings (or HF_TOKEN) "
+                "at https://huggingface.co/settings/tokens/ and retry the download."
+            )
+        return (
+            "Your Hugging Face token is invalid or expired. "
+            "Please update your token in ComfyUI Settings (or HF_TOKEN) "
+            "at https://huggingface.co/settings/tokens/ and retry the download."
+        )
 
     is_gated = any(
         m in raw_error_lower
@@ -651,7 +712,7 @@ def format_download_error(e: Exception | str, repo_name: str = "", token: Option
                 f"2. Add your Hugging Face token in ComfyUI settings or set the HF_TOKEN environment variable."
             )
 
-    if "invalid credentials" in raw_error_lower or "401" in raw_error_lower:
+    if is_auth_401:
         if clean_repo:
             return (
                 f"Invalid or missing Hugging Face token for repository '{clean_repo}'. "
@@ -870,7 +931,8 @@ def run_download(parsed_data: dict,
                  return_info: bool = False,
                  target_filename: Optional[str] = None,
                  status_cb: Optional[Callable[[str], None]] = None,
-                 cancel_check: Optional[Callable[[], bool]] = None) -> tuple:
+                 cancel_check: Optional[Callable[[], bool]] = None,
+                 pause_check: Optional[Callable[[], bool]] = None) -> tuple:
     """
     Downloads a single file from Hugging Face Hub and moves it to models/<final_folder>
     (a rename when the HF cache is on the same drive, otherwise a copy), then removes its
@@ -878,6 +940,9 @@ def run_download(parsed_data: dict,
     """
     token = get_token()
     print("[DEBUG] run_download (single-file) started")
+
+    _is_paused = lambda: bool(pause_check and pause_check())
+    _is_stopped = lambda: bool((cancel_check and cancel_check()) or _is_paused())
 
     file_name = parsed_data.get("file", "unknown.bin").strip("/")
     sub = parsed_data.get("subfolder", "").strip("/")
@@ -961,7 +1026,7 @@ def run_download(parsed_data: dict,
             def _stream_response_to_file(response, dest_file: str) -> None:
                 with open(dest_file, "wb") as f:
                     while True:
-                        if cancel_check and cancel_check():
+                        if _is_stopped():
                             raise InterruptedError("Download cancelled")
                         chunk = response.read(8 * 1024 * 1024)
                         if not chunk:
@@ -969,7 +1034,7 @@ def run_download(parsed_data: dict,
                         f.write(chunk)
 
             def _run_download_attempt(kwargs: dict, use_xet: bool) -> dict:
-                if cancel_check and cancel_check():
+                if _is_stopped():
                     raise InterruptedError("Download cancelled")
 
                 if use_xet:
@@ -985,7 +1050,7 @@ def run_download(parsed_data: dict,
                     path = hf_hub_download(**kwargs)
                     return {"ok": True, "path": path}
                 except Exception as e1:
-                    if cancel_check and cancel_check():
+                    if _is_stopped():
                         raise InterruptedError("Download cancelled")
                     err1_low = str(e1).lower()
                     is_gated1 = any(
@@ -1006,7 +1071,7 @@ def run_download(parsed_data: dict,
                         return {"ok": False, "error": str(e1)}
 
                     try:
-                        if cancel_check and cancel_check():
+                        if _is_stopped():
                             raise InterruptedError("Download cancelled")
                         # Stage 2: huggingface_hub download without token (handles restricted fine-grained tokens on public repos)
                         no_tok_kwargs = kwargs.copy()
@@ -1014,7 +1079,7 @@ def run_download(parsed_data: dict,
                         path = hf_hub_download(**no_tok_kwargs)
                         return {"ok": True, "path": path}
                     except Exception as e2:
-                        if cancel_check and cancel_check():
+                        if _is_stopped():
                             raise InterruptedError("Download cancelled")
                         repo_id_kw = kwargs.get("repo_id")
                         filename = kwargs.get("filename")
@@ -1035,7 +1100,7 @@ def run_download(parsed_data: dict,
                         opener = urllib.request.build_opener(NoAuthRedirectHandler)
                         dest_file = os.path.join(comfy_temp, os.path.basename(str(filename or "download.bin")))
                         try:
-                            if cancel_check and cancel_check():
+                            if _is_stopped():
                                 raise InterruptedError("Download cancelled")
                             # Stage 3: manual redirect download with token
                             req = urllib.request.Request(url)
@@ -1049,7 +1114,7 @@ def run_download(parsed_data: dict,
                             _safe_remove(dest_file)
                             raise
                         except Exception as e3:
-                            if cancel_check and cancel_check():
+                            if _is_stopped():
                                 _safe_remove(dest_file)
                                 raise InterruptedError("Download cancelled")
                             try:
@@ -1071,9 +1136,9 @@ def run_download(parsed_data: dict,
 
             last_error = "Unknown error"
             for xet_flag in ["1", "0"]:
-                if cancel_check and cancel_check():
+                if _is_stopped():
                     abort_hf_transfer()
-                    if repo_id:
+                    if repo_id and not _is_paused():
                         cleanup_repo_locks(repo_id)
                     raise InterruptedError("Download cancelled")
 
@@ -1085,7 +1150,7 @@ def run_download(parsed_data: dict,
                     except InterruptedError as ie:
                         attempt_result.update({"ok": False, "cancelled": True, "error": str(ie)})
                     except Exception as exc:
-                        if cancel_check and cancel_check():
+                        if _is_stopped():
                             attempt_result.update({"ok": False, "cancelled": True, "error": "Download cancelled"})
                         else:
                             attempt_result.update({"ok": False, "error": str(exc)})
@@ -1094,7 +1159,7 @@ def run_download(parsed_data: dict,
                 worker_thread.start()
 
                 while worker_thread.is_alive():
-                    if cancel_check and cancel_check():
+                    if _is_stopped():
                         abort_hf_transfer()
                         worker_thread.join(timeout=10.0)
                         if repo_id:
@@ -1102,7 +1167,7 @@ def run_download(parsed_data: dict,
                         raise InterruptedError("Download cancelled")
                     time.sleep(0.1)
 
-                if attempt_result.get("cancelled") or (cancel_check and cancel_check()):
+                if attempt_result.get("cancelled") or _is_stopped():
                     abort_hf_transfer()
                     if repo_id:
                         cleanup_repo_locks(repo_id)
@@ -1124,7 +1189,7 @@ def run_download(parsed_data: dict,
         })
         if not file_path_in_cache:
             raise RuntimeError("hf_hub_download did not return a cache path.")
-        if cancel_check and cancel_check():
+        if _is_stopped():
             raise InterruptedError("Download cancelled")
 
         if status_cb:
@@ -1138,10 +1203,10 @@ def run_download(parsed_data: dict,
         # The returned cache path is usually a relative symlink into the cache's blobs/, so
         # move the file it resolves to; moving the link itself would leave a broken symlink.
         source_file = os.path.realpath(file_path_in_cache)
-        moved = _move_file_into_place(source_file, copy_tmp_path, cancel_check)
+        moved = _move_file_into_place(source_file, copy_tmp_path, _is_stopped)
         os.replace(copy_tmp_path, dest_path)
         copy_tmp_path = ""
-        if cancel_check and cancel_check():
+        if _is_stopped():
             raise InterruptedError("Download cancelled")
         print(f"[DEBUG] File {'moved' if moved else 'copied'} to:", dest_path)
 
@@ -1153,7 +1218,7 @@ def run_download(parsed_data: dict,
             try:
                 if status_cb:
                     status_cb("verifying")
-                if cancel_check and cancel_check():
+                if _is_stopped():
                     raise InterruptedError("Download cancelled")
                 _verify_file_integrity(dest_path, expected_size, expected_sha)
             except InterruptedError:
@@ -1176,14 +1241,20 @@ def run_download(parsed_data: dict,
         abort_hf_transfer()
         if copy_tmp_path:
             _safe_remove(copy_tmp_path)
-        if dest_path and os.path.exists(dest_path):
-            _safe_remove(dest_path)
-        clear_cache_for_repo(parsed_data.get("repo", ""))
-        cancel_msg = "Download cancelled"
-        print("[DEBUG]", cancel_msg)
+        paused_only = _is_paused()
+        repo_id_clean = str(parsed_data.get("repo") or "").strip()
+        if not paused_only:
+            if dest_path and os.path.exists(dest_path):
+                _safe_remove(dest_path)
+            clear_cache_for_repo(repo_id_clean)
+        else:
+            if repo_id_clean:
+                cleanup_repo_locks(repo_id_clean)
+        stop_msg = "Download paused" if paused_only else "Download cancelled"
+        print("[DEBUG]", stop_msg)
         if return_info:
-            return (cancel_msg, "", {"expected_size": expected_size, "expected_sha": expected_sha})
-        return (cancel_msg, "") if sync else ("", "")
+            return (stop_msg, "", {"expected_size": expected_size, "expected_sha": expected_sha})
+        return (stop_msg, "") if sync else ("", "")
     except Exception as e:
         print(f"[DEBUG] Download exception (raw): {e}")
         error_msg = format_download_error(e, parsed_data.get("repo", ""), token)

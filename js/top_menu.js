@@ -115,12 +115,19 @@ const ensureButtonStyles = () => {
         }
         html[data-hf-dl-minimized-spinner="1"] button.${TRIGGER_CLASS}.${TRIGGER_CLASS} > i.${ICON_CLASS} {
             background-image: none;
+            width: 16px;
+            height: 16px;
             display: inline-flex;
             align-items: center;
             justify-content: center;
-            font-size: 14px;
-            line-height: 1;
             color: var(--foreground, #ffffff);
+        }
+        @keyframes hfMenuIconSpin {
+            from { transform: rotate(0deg); }
+            to { transform: rotate(360deg); }
+        }
+        button.${TRIGGER_CLASS}.${TRIGGER_CLASS} > i.${ICON_CLASS}.hf-menu-spin-icon {
+            animation: hfMenuIconSpin 900ms linear infinite;
         }
         button.${TRIGGER_CLASS}.${TRIGGER_CLASS}::after {
             content: "";
@@ -155,9 +162,10 @@ const syncButtonSpinnerIcon = (showSpinner) => {
     if (typeof document === "undefined") return;
     const icons = document.querySelectorAll(`button.${TRIGGER_CLASS} > i.${ICON_CLASS}`);
     for (const iconEl of icons) {
-        iconEl.classList.toggle("pi", showSpinner);
-        iconEl.classList.toggle("pi-spinner-dotted", showSpinner);
-        iconEl.classList.toggle("pi-spin", showSpinner);
+        iconEl.classList.remove("pi", "pi-spinner-dotted", "pi-spin");
+        iconEl.classList.toggle("icon-[lucide--loader-circle]", showSpinner);
+        iconEl.classList.toggle("size-4", showSpinner);
+        iconEl.classList.toggle("hf-menu-spin-icon", showSpinner);
     }
 };
 
