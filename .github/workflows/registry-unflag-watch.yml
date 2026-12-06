@@ -1,0 +1,18 @@
+name: Registry Unflag Watch
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 * * * *"
+
+jobs:
+  check-unflag:
+    name: Check latest registry version and request unflag if flagged
+    runs-on: ubuntu-latest
+    if: ${{ github.repository_owner == 'jnxmx' }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+      - name: Check registry status & file unflag request if flagged
+        env:
+          REGISTRY_ISSUE_TOKEN: ${{ secrets.REGISTRY_ISSUE_TOKEN }}
+        run: python3 .github/scripts/comfy_registry_maintenance.py --request-unflag --poll-attempts 1

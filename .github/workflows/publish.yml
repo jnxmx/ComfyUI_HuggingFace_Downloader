@@ -35,5 +35,6 @@ jobs:
         if: always() && (steps.publish.outcome == 'success' || steps.publish.outcome == 'skipped' || github.event_name == 'workflow_dispatch')
         env:
           REGISTRY_ACCESS_TOKEN: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
+          REGISTRY_FIREBASE_JWT: ${{ secrets.REGISTRY_FIREBASE_JWT }}
           REGISTRY_ISSUE_TOKEN: ${{ secrets.REGISTRY_ISSUE_TOKEN }}
         run: python3 .github/scripts/comfy_registry_maintenance.py --delete-old-flagged --request-unflag

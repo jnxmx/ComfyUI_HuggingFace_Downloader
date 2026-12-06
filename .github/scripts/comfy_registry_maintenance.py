@@ -138,35 +138,54 @@ def delete_node_version(
         f"/nodes/{urllib.parse.quote(node_id)}"
         f"/versions/{urllib.parse.quote(version_id)}"
     )
-    for auth_headers in (
-        {"Authorization": f"Bearer {token}"},
-        {"X-API-Key": token},
-    ):
-        status, resp = _http_json("DELETE", url, headers=auth_headers)
-        if status in (200, 202, 204):
-            return True, status, "deleted"
-        if status == 404:
-            return True, status, "already deleted"
-        if status not in (401, 403):
-            return False, status, str(resp)[:200]
-    return False, status, f"auth rejected ({str(resp)[:200]})"
+    status, resp = _http_json(
+        "DELETE",
+        url,
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    if status in (200, 202, 204):
+        return True, status, "deleted"
+    if status == 404:
+        return True, status, "already deleted"
+    if status in (401, 403):
+        return False, status, f"auth rejected ({str(resp)[:200]})"
+    return False, status, str(resp)[:200]
 
 
 def _format_status_reason(raw_reason: object) -> str:
     if not raw_reason:
-        return "(none returned by API)"
+        return "- (none returned by API)"
+    parsed = raw_reason
     if isinstance(raw_reason, str):
         text = raw_reason.strip()
         try:
             parsed = json.loads(text)
-            text = json.dumps(parsed, indent=2)
         except Exception:
-            pass
-    else:
-        text = json.dumps(raw_reason, indent=2)
+            if len(text) > 1800:
+                text = text[:1800] + "\n... (truncated)"
+            return f"```\n{text}\n```"
+    if isinstance(parsed, list):
+        lines = []
+        for idx, item in enumerate(parsed, start=1):
+            if not isinstance(item, dict):
+                lines.append(f"- `{item}`")
+                continue
+            fpath = str(item.get("file_path") or "?").strip()
+            lineno = item.get("line_number")
+            loc = f"{fpath}:{lineno}" if lineno is not None else fpath
+            itype = str(item.get("issue_type") or "finding").strip()
+            snippet = str(item.get("line_snippet") or "").strip().replace("`", "'")
+            if len(snippet) > 140:
+                snippet = snippet[:137] + "..."
+            entry = f"{idx}. `{loc}` — `{itype}`"
+            if snippet:
+                entry += f": `{snippet}`"
+            lines.append(entry)
+        return "\n".join(lines) if lines else "- (empty findings list)"
+    text = json.dumps(parsed, indent=2)
     if len(text) > 1800:
         text = text[:1800] + "\n... (truncated)"
-    return text
+    return f"```json\n{text}\n```"
 
 
 def build_unflag_issue_payload(meta: dict[str, str], version_obj: dict) -> tuple[str, str]:
@@ -176,7 +195,7 @@ def build_unflag_issue_payload(meta: dict[str, str], version_obj: dict) -> tuple
     publisher_id = meta["publisher_id"]
     repo_url = meta["repo_url"] or f"https://github.com/jnxmx/{meta['name']}"
     reason_raw = version_obj.get("status_reason") or version_obj.get("statusReason")
-    reason_text = _format_status_reason(reason_raw)
+    findings_md = _format_status_reason(reason_raw)
 
     title = f"Manual review request: {node_id} v{version}"
     body = f"""### Manual Review Request for False-Positive Flagged Version
@@ -189,16 +208,15 @@ def build_unflag_issue_payload(meta: dict[str, str], version_obj: dict) -> tuple
 - **Repository:** {repo_url}
 - **Registry URL:** https://registry.comfy.org/publishers/{publisher_id}/nodes/{node_id}
 
-### Scanner Finding
-```json
-{reason_text}
-```
+### Scanner Findings
+{findings_md}
 
-### Why This Is a False Positive
+### Why These Are False Positives
 `{meta["name"]}` is an open-source ComfyUI custom node for downloading missing Hugging Face / Civitai workflow models and backing up/restoring user workflows and models to their own Hugging Face repository.
-- Any `os.environ["HF_HUB_DISABLE_XET"]` / `os.environ["HF_HUB_ENABLE_HF_XET"]` assignment only switches Hugging Face Hub's download transport between Xet and standard HTTP during model downloads.
-- Network calls only access Hugging Face, Civitai, and user-initiated download URLs using user-supplied settings/tokens passed in HTTP headers.
-- All local file paths are validated against ComfyUI's allowed model directories (`file_manager.is_path_within_allowed_roots`).
+- **Environment variables (`os.environ`):** Only switches Hugging Face Hub transport/concurrency (`HF_HUB_DISABLE_XET`, `HF_HUB_ENABLE_HF_XET`, `HF_XET_FIXED_DOWNLOAD_CONCURRENCY`) during downloads or reads user-configured optional env overrides (`HF_TOKEN`, `COMFYUI_BACKUP`, `HF_SEARCH_MAX_CALLS`).
+- **Network calls (`urllib`):** Only connects to Hugging Face, Civitai, this repository's own metadata URL (`db_version.json` on `raw.githubusercontent.com/jnxmx/ComfyUI_HuggingFace_Downloader`), and user-initiated model download URLs, sending user tokens strictly in HTTP headers.
+- **JavaScript triggers:** Standard frontend state store binding (`entry.bind(store)`) and `xhr.send(formData)` for file upload to the user's own local ComfyUI backend endpoint.
+- **Path safety:** All local file writes/reads are strictly validated against ComfyUI's allowed model directories (`file_manager.is_path_within_allowed_roots`).
 
 Please manually review and unflag `{node_id}@{version}` (`{version_id}`). Thank you!
 """
@@ -265,7 +283,10 @@ def main() -> int:
     node_id = meta["node_id"]
     current_version = meta["version"]
     publisher_id = meta["publisher_id"]
-    registry_token = str(os.getenv("REGISTRY_ACCESS_TOKEN") or "").strip()
+    delete_token = (
+        str(os.getenv("REGISTRY_FIREBASE_JWT") or "").strip()
+        or str(os.getenv("REGISTRY_ACCESS_TOKEN") or "").strip()
+    )
     gh_issue_token = str(os.getenv("REGISTRY_ISSUE_TOKEN") or "").strip()
 
     summary_lines = [f"## Comfy Registry Maintenance (`{node_id}` v`{current_version}`)", ""]
@@ -280,30 +301,40 @@ def main() -> int:
         print(f"[INFO] Found {len(old_flagged)} previous flagged version(s) to delete.")
         if not old_flagged:
             summary_lines.append("- No previous flagged versions found.")
-        elif not registry_token:
-            msg = "REGISTRY_ACCESS_TOKEN is not set; skipped deleting previous flagged versions."
+        elif not delete_token:
+            msg = "Neither REGISTRY_FIREBASE_JWT nor REGISTRY_ACCESS_TOKEN is set; skipped deleting previous flagged versions."
             print(f"[WARN] {msg}")
             summary_lines.append(f"- {msg}")
         else:
             deleted = []
             failed = []
+            auth_blocked = False
             for v in old_flagged:
                 ver_str = str(v.get("version") or "")
                 ver_id = str(v.get("id") or "")
                 if not ver_id:
                     failed.append((ver_str, "missing version id"))
                     continue
-                ok, code, detail = delete_node_version(publisher_id, node_id, ver_id, registry_token)
+                ok, code, detail = delete_node_version(publisher_id, node_id, ver_id, delete_token)
                 if ok:
                     print(f"[OK] Version {ver_str} ({ver_id}): {detail} (HTTP {code})")
                     deleted.append(ver_str)
                 else:
                     print(f"[WARN] Failed to delete {ver_str} ({ver_id}): HTTP {code} {detail}")
                     failed.append((ver_str, f"HTTP {code}: {detail}"))
+                    if code == 401:
+                        auth_blocked = True
+                        break
             summary_lines.append(
                 f"- Deleted **{len(deleted)}/{len(old_flagged)}** previous flagged version(s)."
             )
-            if failed:
+            if auth_blocked:
+                summary_lines.append(
+                    "- Stopping cleanup: Comfy Registry `DELETE /versions/{id}` (`BearerAuth`) requires a "
+                    "Firebase web session JWT from `registry.comfy.org` (publisher PATs like "
+                    "`REGISTRY_ACCESS_TOKEN` only have publish permission)."
+                )
+            elif failed:
                 summary_lines.append(
                     "- Failed deletions: " + ", ".join(f"`{ver}` ({err})" for ver, err in failed[:10])
                 )
