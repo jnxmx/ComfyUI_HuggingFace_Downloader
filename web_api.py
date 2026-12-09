@@ -940,47 +940,133 @@ def _normalize_display_name(value: str | None) -> str:
     return text.strip("/")
 
 
-def _derive_file_display_name(model: dict) -> str:
-    display_name = _normalize_display_name(model.get("display_name"))
-    if display_name:
-        return display_name
+_BARE_MODEL_FOLDER_NAMES = frozenset({
+    "checkpoints",
+    "diffusion_models",
+    "unet",
+    "vae",
+    "vae_approx",
+    "loras",
+    "text_encoders",
+    "clip",
+    "clip_vision",
+    "controlnet",
+    "upscale_models",
+    "latent_upscale_models",
+    "audio_encoders",
+    "embeddings",
+    "style_models",
+    "detection",
+    "ultralytics",
+    "sams",
+    "ipadapter",
+    "animatediff_models",
+    "photomaker",
+})
 
-    requested_path = _normalize_display_name(model.get("requested_path"))
-    if requested_path:
-        return requested_path
 
-    explicit = _sanitize_filename_hint(model.get("filename"))
-    if explicit:
-        return explicit
+def _is_bare_model_folder_name(value: str | None) -> bool:
+    cleaned = os.path.basename(str(value or "").replace("\\", "/").strip()).lower()
+    if not cleaned or "." in cleaned:
+        return False
+    return cleaned in _BARE_MODEL_FOLDER_NAMES
 
-    hf_path = _sanitize_filename_hint(model.get("hf_path"))
-    if hf_path:
-        return hf_path
 
-    url = str(model.get("url") or "").strip()
-    if not url:
+def _extract_filename_from_url(url: str | None) -> str:
+    url_str = str(url or "").strip()
+    if not url_str:
         return ""
-
-    if _is_supported_hf_link(url):
+    if _is_supported_hf_link(url_str):
         try:
-            parsed = parse_link(url)
+            parsed = parse_link(url_str)
             parsed_file = _sanitize_filename_hint(parsed.get("file"))
             if parsed_file:
                 return parsed_file
         except Exception:
             pass
-
-    if _is_direct_http_url(url):
+    if _is_direct_http_url(url_str):
         try:
-            parsed_url = urlparse(url)
+            parsed_url = urlparse(url_str)
             tail = _sanitize_filename_hint(unquote(os.path.basename((parsed_url.path or "").rstrip("/"))))
             if tail:
                 return tail
         except Exception:
             pass
+    return ""
+
+
+def _derive_file_display_name(model: dict) -> str:
+    url = str(model.get("url") or "").strip()
+    url_filename = _extract_filename_from_url(url)
+
+    for candidate in (
+        _normalize_display_name(model.get("display_name")),
+        _normalize_display_name(model.get("requested_path")),
+        _sanitize_filename_hint(model.get("filename")),
+        _sanitize_filename_hint(model.get("hf_path")),
+    ):
+        if not candidate:
+            continue
+        if _is_bare_model_folder_name(candidate) and url_filename:
+            continue
+        return candidate
+
+    if url_filename:
+        return url_filename
+
+    if url and _is_direct_http_url(url):
         return "download"
 
     return ""
+
+
+def _resolve_queued_file_identity(
+    model: dict,
+    folder: str,
+    url: str,
+    is_hf_file_download: bool,
+    folder_locked: bool = False,
+) -> tuple[str, str, str, str | None, str | None]:
+    """Return (filename, folder, display_name, requested_path, target_filename), guarding bare folder names."""
+    url_filename = _extract_filename_from_url(url)
+    bare_folder_hint = ""
+    for raw_hint in (
+        model.get("target_filename"),
+        model.get("filename"),
+        model.get("requested_path"),
+        model.get("display_name"),
+    ):
+        hint_clean = os.path.basename(str(raw_hint or "").replace("\\", "/").strip())
+        if _is_bare_model_folder_name(hint_clean):
+            bare_folder_hint = hint_clean.lower()
+            break
+
+    if (not folder_locked) and folder == "checkpoints" and bare_folder_hint:
+        folder = sanitize_rel_folder(bare_folder_hint) or folder
+
+    model_for_name = dict(model)
+    if url:
+        model_for_name["url"] = url
+    filename = _derive_file_display_name(model_for_name) or "download"
+
+    requested_filename = _sanitize_filename_hint(model.get("target_filename"))
+    if not requested_filename and is_hf_file_download:
+        requested_filename = _sanitize_filename_hint(model.get("filename"))
+    if not requested_filename:
+        requested_filename = _sanitize_filename_hint(model.get("hf_path"))
+    if _is_bare_model_folder_name(requested_filename) and url_filename:
+        requested_filename = url_filename
+
+    display_name = _normalize_display_name(model.get("display_name"))
+    if _is_bare_model_folder_name(display_name) and url_filename:
+        display_name = filename
+    display_name = display_name or filename
+
+    requested_path = _normalize_display_name(model.get("requested_path")) or None
+    if requested_path and _is_bare_model_folder_name(requested_path) and url_filename:
+        requested_path = None
+
+    return filename, folder, display_name, requested_path, requested_filename or None
 
 def _build_parsed_download_info(model: dict) -> dict:
     """Build parsed download info for run_download using HF repo/path if provided."""
@@ -3705,7 +3791,19 @@ def setup(app_or_server):
                     model_for_name["url"] = url
                 if filename and not model_for_name.get("filename"):
                     model_for_name["filename"] = filename
-                filename = _derive_file_display_name(model_for_name) or "download"
+                (
+                    filename,
+                    folder,
+                    resolved_display_name,
+                    resolved_requested_path,
+                    requested_filename,
+                ) = _resolve_queued_file_identity(
+                    model_for_name,
+                    folder,
+                    url,
+                    is_hf_file_download,
+                    folder_locked=folder_locked,
+                )
 
             download_id = f"dl_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
             item = dict(model)
@@ -3716,16 +3814,15 @@ def setup(app_or_server):
                     item["expected_size"] = resolved_expected_size
                 if resolved_expected_sha:
                     item["expected_sha"] = resolved_expected_sha
-            requested_filename = _sanitize_filename_hint(model.get("target_filename"))
-            if not requested_filename and download_mode == "file" and is_hf_file_download:
-                requested_filename = _sanitize_filename_hint(model.get("filename"))
-            if not requested_filename and download_mode == "file":
-                requested_filename = _sanitize_filename_hint(model.get("hf_path"))
+            else:
+                resolved_display_name = _normalize_display_name(model.get("display_name")) or filename
+                resolved_requested_path = _normalize_display_name(model.get("requested_path")) or None
+                requested_filename = _sanitize_filename_hint(model.get("target_filename")) or None
             item["download_id"] = download_id
             item["filename"] = filename
-            item["display_name"] = _normalize_display_name(model.get("display_name")) or filename
-            item["requested_path"] = _normalize_display_name(model.get("requested_path")) or None
-            item["target_filename"] = requested_filename or None
+            item["display_name"] = resolved_display_name
+            item["requested_path"] = resolved_requested_path
+            item["target_filename"] = requested_filename
             item["folder"] = folder
             item["download_mode"] = download_mode
             destination_key = _download_destination_key(item)

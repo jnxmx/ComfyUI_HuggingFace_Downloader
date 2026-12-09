@@ -413,12 +413,13 @@ export const subscribeDialogStore = (callback, { immediate = false } = {}) => {
     const emitFromDialogStore = (dialogStore, force = false) => {
         const stackRaw = unwrapStoreValue(dialogStore?.dialogStack);
         const dialogStack = Array.isArray(stackRaw) ? stackRaw : [];
-        const isTemplateSelectorOpen = dialogStack.some(
-            (entry) => entry?.key === TEMPLATE_SELECTOR_DIALOG_KEY
-        );
-        const keysSig = dialogStack
+        const activeKey = String(unwrapStoreValue(dialogStore?.activeKey) || "");
+        const isTemplateSelectorOpen =
+            activeKey === TEMPLATE_SELECTOR_DIALOG_KEY ||
+            dialogStack.some((entry) => entry?.key === TEMPLATE_SELECTOR_DIALOG_KEY);
+        const keysSig = `${activeKey}::${dialogStack
             .map((entry) => String(entry?.key || ""))
-            .join("|");
+            .join("|")}`;
         if (!force && isTemplateSelectorOpen === lastOpen && keysSig === lastKeysSig) {
             return;
         }

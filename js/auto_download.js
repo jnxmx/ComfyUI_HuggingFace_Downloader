@@ -7392,6 +7392,71 @@ app.registerExtension({
             }
         };
 
+        const BARE_MODEL_FOLDER_NAMES = new Set([
+            "checkpoints",
+            "diffusion_models",
+            "unet",
+            "vae",
+            "vae_approx",
+            "loras",
+            "text_encoders",
+            "clip",
+            "clip_vision",
+            "controlnet",
+            "upscale_models",
+            "latent_upscale_models",
+            "audio_encoders",
+            "embeddings",
+            "style_models",
+            "detection",
+            "ultralytics",
+            "sams",
+            "ipadapter",
+            "animatediff_models",
+            "photomaker",
+        ]);
+
+        const NON_FOLDER_UI_WORDS = new Set([
+            "download",
+            "locate",
+            "import",
+            "retry",
+            "missing",
+            "models",
+            "queued",
+            "queuing",
+            "checking",
+            "unknown",
+        ]);
+
+        const isBareModelFolderName = (value) => {
+            const cleaned = String(value || "").trim().toLowerCase();
+            if (!cleaned || cleaned.includes(".")) return false;
+            return BARE_MODEL_FOLDER_NAMES.has(cleaned);
+        };
+
+        const normalizeNativeCategoryToFolder = (rawText) => {
+            const head = String(rawText || "").split("·")[0].trim();
+            if (!head || head.includes(".") || head.length > 48) return "";
+            if (/\b(?:KB|MB|GB|TB|bytes)\b/i.test(head)) return "";
+            if (!/^[a-zA-Z0-9 _/-]+$/.test(head)) return "";
+            const lower = head.toLowerCase();
+            if (NON_FOLDER_UI_WORDS.has(lower)) return "";
+            if (lower === "diffusion") return "diffusion_models";
+            if (lower === "lora") return "loras";
+            if (lower === "checkpoint") return "checkpoints";
+            const normalized = lower.replace(/\s+/g, "_");
+            if (NON_FOLDER_UI_WORDS.has(normalized)) return "";
+            if (
+                BARE_MODEL_FOLDER_NAMES.has(normalized) ||
+                (Array.isArray(availableFolders) && availableFolders.includes(normalized)) ||
+                /^[a-z0-9_/-]+$/.test(normalized)
+            ) {
+                return normalized;
+            }
+            return "";
+        };
+
         const buildQueueItemForNativeRow = (candidate, rowNameHint = "", rowFolderHint = "") => {
             const entry = candidate ? createFrontendMissingModelEntryFromCandidate(candidate) : null;
             const rawName = String(
@@ -7401,16 +7466,23 @@ app.registerExtension({
             const catalogMatch = lookupResolvedCatalogModel(rawName) || lookupResolvedCatalogModel(rowNameHint);
             const url = String(candidate?.url || entry?.url || catalogMatch?.url || "").trim();
             if (!url) return null;
-            const filename = getPathBasename(entry?.filename || catalogMatch?.filename || rawName) || rawName;
+            const urlFilename = parseFilenameFromUrl(url) || "";
+            const candidateFilename = getPathBasename(entry?.filename || catalogMatch?.filename || rawName) || rawName;
+            const filename =
+                (isBareModelFolderName(candidateFilename) && urlFilename ? urlFilename : candidateFilename) ||
+                urlFilename ||
+                candidateFilename;
+            const effectivePathName = isBareModelFolderName(rawName) && urlFilename ? urlFilename : rawName;
             const folder = String(
                 candidate?.directory ||
                 catalogMatch?.folder ||
                 entry?.directory ||
                 rowFolderHint ||
+                (isBareModelFolderName(rawName) ? normalizeNativeCategoryToFolder(rawName) : "") ||
                 inferSuggestedFolderFromRunHookSignals({
-                    filename: rawName,
-                    requested_path: rawName,
-                    requestedPath: rawName,
+                    filename: effectivePathName,
+                    requested_path: effectivePathName,
+                    requestedPath: effectivePathName,
                 }) ||
                 "checkpoints"
             ).trim();
@@ -7418,13 +7490,13 @@ app.registerExtension({
             return {
                 filename,
                 target_filename: filename,
-                display_name: rawName,
-                requested_path: rawName,
+                display_name: effectivePathName,
+                requested_path: effectivePathName,
                 url,
                 folder,
                 sizeBytes,
-                folder_locked: Boolean(catalogMatch?.folder && candidate?.directory),
-                locked_folder: String(candidate?.directory || catalogMatch?.folder || "").trim(),
+                folder_locked: Boolean((catalogMatch?.folder && candidate?.directory) || rowFolderHint),
+                locked_folder: String(candidate?.directory || catalogMatch?.folder || rowFolderHint || "").trim(),
             };
         };
 
@@ -7456,7 +7528,7 @@ app.registerExtension({
         const collectNonButtonTextLines = (rowEl) => {
             if (!rowEl || !(rowEl instanceof Element)) return [];
             const ignoredSelector =
-                '[data-testid="missing-model-download"], [data-testid="missing-model-locate"], [data-testid="hf-download-split"], [data-testid="hf-download-to-comfy"], button';
+                '[data-testid="missing-model-download"], [data-testid="missing-model-download-retry"], [data-testid="missing-model-download-pause"], [data-testid="missing-model-download-cancel"], [data-testid="missing-model-locate"], [data-testid="missing-model-expand"], [data-testid="missing-model-gated-access"], [data-testid="missing-model-ask-agent"], [data-testid="missing-model-import"], [data-testid="missing-model-use-replacement"], [data-testid="missing-model-reference-count"], [data-testid="hf-download-split"], [data-testid="hf-download-to-comfy"], [data-testid="hf-native-row-lock"], [aria-label*="copy" i], [title*="copy" i]';
             const lines = [];
             let current = "";
             const walk = (node) => {
@@ -7522,14 +7594,9 @@ app.registerExtension({
         const extractNativeRowFolderHint = (rowEl) => {
             const lines = collectNonButtonTextLines(rowEl);
             for (const line of lines) {
-                const head = line.split("·")[0].trim();
-                if (
-                    head &&
-                    !/\s/.test(head) &&
-                    !head.includes(".") &&
-                    /^[a-zA-Z0-9_/-]+$/.test(head)
-                ) {
-                    return head;
+                const folder = normalizeNativeCategoryToFolder(line);
+                if (folder) {
+                    return folder;
                 }
             }
             return "";
@@ -8195,12 +8262,8 @@ app.registerExtension({
             return captured;
         };
 
-        const reverseTemplateCategoryLabel = (description) => {
-            const head = String(description || "").split("·")[0].trim().toLowerCase();
-            if (!head || head === "models") return "";
-            if (head === "diffusion") return "diffusion_models";
-            return head.replace(/\s+/g, "_");
-        };
+        const reverseTemplateCategoryLabel = (description) =>
+            normalizeNativeCategoryToFolder(description);
 
         const buildTemplateQueueItem = (captured, fallbackName = "", folderHint = "") => {
             const rawName = String(captured?.filename || fallbackName || "").trim();
@@ -8210,15 +8273,23 @@ app.registerExtension({
                 (fallbackName ? lookupResolvedCatalogModel(fallbackName) : null);
             const url = String(captured?.url || catalogMatch?.url || "").trim();
             if (!url) return null;
-            const filename =
+            const urlFilename = parseFilenameFromUrl(url) || "";
+            const candidateFilename =
                 getPathBasename(catalogMatch?.filename || rawName || fallbackName) || rawName || fallbackName;
+            const filename =
+                (isBareModelFolderName(candidateFilename) && urlFilename ? urlFilename : candidateFilename) ||
+                urlFilename ||
+                candidateFilename;
+            const effectivePathName =
+                isBareModelFolderName(rawName) && urlFilename ? urlFilename : (rawName || filename);
             const folder = String(
                 folderHint ||
                 catalogMatch?.folder ||
+                (isBareModelFolderName(rawName) ? normalizeNativeCategoryToFolder(rawName) : "") ||
                 inferSuggestedFolderFromRunHookSignals({
-                    filename: rawName || filename,
-                    requested_path: rawName || filename,
-                    requestedPath: rawName || filename,
+                    filename: effectivePathName,
+                    requested_path: effectivePathName,
+                    requestedPath: effectivePathName,
                 }) ||
                 "checkpoints"
             ).trim();
@@ -8227,14 +8298,22 @@ app.registerExtension({
             return {
                 filename,
                 target_filename: filename,
-                display_name: rawName || filename,
-                requested_path: rawName || filename,
+                display_name: effectivePathName,
+                requested_path: effectivePathName,
                 url,
                 folder,
                 sizeBytes,
                 folder_locked: Boolean(lockedFolder),
                 locked_folder: lockedFolder,
             };
+        };
+
+        const isTemplateRowDownloadButton = (btn) => {
+            if (!btn || !(btn instanceof Element)) return false;
+            if (btn.querySelector('[class*="--download"], i.pi-download')) return true;
+            const aria = String(btn.getAttribute("aria-label") || "").trim();
+            const title = String(btn.getAttribute("title") || "").trim();
+            return /^download\b/i.test(aria) || /^download\b/i.test(title);
         };
 
         const injectTemplateDetailDownloadButtons = () => {
@@ -8251,9 +8330,7 @@ app.registerExtension({
                 const candidateButtons = Array.from(
                     li.querySelectorAll(`button:not([${NATIVE_DOWNLOAD_TO_COMFY_ATTR}])`)
                 );
-                const nativeRowBtn = candidateButtons.find((btn) =>
-                    Boolean(btn.querySelector('[class*="tabler--download"]'))
-                );
+                const nativeRowBtn = candidateButtons.find(isTemplateRowDownloadButton);
                 let rowSplit = li.querySelector('[data-testid="hf-template-row-download-split"]');
 
                 if (!nativeRowBtn) {
@@ -8262,8 +8339,19 @@ app.registerExtension({
                 }
 
                 downloadableRowCount += 1;
-                const nameEl = li.querySelector("span.truncate.text-sm");
-                const descEl = li.querySelector("span.truncate.text-xs");
+                const titledSpans = Array.from(li.querySelectorAll("span[title]"));
+                const nameEl =
+                    li.querySelector("span.truncate.text-sm") ||
+                    titledSpans.find((el) => {
+                        const t = String(el.getAttribute("title") || "").trim();
+                        return t && !t.includes("·");
+                    }) ||
+                    titledSpans[0] ||
+                    null;
+                const descEl =
+                    li.querySelector("span.truncate.text-xs") ||
+                    titledSpans.find((el) => el !== nameEl) ||
+                    null;
                 const rowName = String(
                     nameEl?.getAttribute("title") || nameEl?.textContent || ""
                 ).trim();
@@ -8454,13 +8542,27 @@ app.registerExtension({
         let templateSelectorInjectRaf = 0;
 
         const findTemplateSelectorDialogRoot = () => {
+            const keyedDialog = document.querySelector(
+                '[data-dialog-key="global-workflow-template-selector"]'
+            );
+            if (keyedDialog) {
+                return keyedDialog;
+            }
             const detailEl = document.querySelector('[data-testid="template-workflow-detail"]');
             if (detailEl) {
-                return detailEl.closest('[role="dialog"], .p-dialog') || detailEl.parentElement || detailEl;
+                return (
+                    detailEl.closest('[data-dialog-key], [role="dialog"], .p-dialog') ||
+                    detailEl.parentElement ||
+                    detailEl
+                );
             }
             const filterBar = document.querySelector('[data-testid="template-filter-bar"]');
             if (filterBar) {
-                return filterBar.closest('[role="dialog"], .p-dialog') || filterBar.parentElement || null;
+                return (
+                    filterBar.closest('[data-dialog-key], [role="dialog"], .p-dialog') ||
+                    filterBar.parentElement ||
+                    null
+                );
             }
             return null;
         };
@@ -8499,7 +8601,7 @@ app.registerExtension({
         const attachTemplateSelectorObserver = (attempt = 0) => {
             const target = findTemplateSelectorDialogRoot();
             if (!target || target === document.body || target === document.documentElement) {
-                if (attempt < 24 && typeof requestAnimationFrame === "function") {
+                if (attempt < 120 && typeof requestAnimationFrame === "function") {
                     templateSelectorAttachRaf = requestAnimationFrame(() => {
                         templateSelectorAttachRaf = 0;
                         attachTemplateSelectorObserver(attempt + 1);
@@ -10671,6 +10773,21 @@ app.registerExtension({
                 document.addEventListener("click", (event) => {
                     const target = event?.target;
                     if (!(target instanceof Element)) return;
+
+                    if (
+                        target.closest(
+                            '[aria-label*="template" i], [title*="template" i], [data-testid*="template" i], [data-dialog-key="global-workflow-template-selector"], [data-testid="template-workflow-detail"]'
+                        )
+                    ) {
+                        rebindPendingStoreSubscriptions();
+                        attachTemplateSelectorObserver(0);
+                        for (const delayMs of [80, 250, 600, 1200]) {
+                            setTimeout(() => {
+                                attachTemplateSelectorObserver(0);
+                            }, delayMs);
+                        }
+                    }
+
                     if (
                         !target.closest(
                             '[aria-label*="properties panel" i], [data-testid^="panel-tab-"], [data-testid="error-overlay"] button'
