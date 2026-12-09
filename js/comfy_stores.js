@@ -396,6 +396,77 @@ export const subscribeRightSidePanel = (callback, { immediate = false } = {}) =>
     };
 };
 
+export const subscribeDialogStore = (callback, { immediate = false } = {}) => {
+    if (typeof callback !== "function") {
+        return () => {};
+    }
+    const TEMPLATE_SELECTOR_DIALOG_KEY = "global-workflow-template-selector";
+    const watchedActions = new Set([
+        "showDialog",
+        "closeDialog",
+        "showLayoutDialog",
+        "closeAllDialogs",
+    ]);
+    let lastOpen = null;
+    let lastKeysSig = null;
+
+    const emitFromDialogStore = (dialogStore, force = false) => {
+        const stackRaw = unwrapStoreValue(dialogStore?.dialogStack);
+        const dialogStack = Array.isArray(stackRaw) ? stackRaw : [];
+        const isTemplateSelectorOpen = dialogStack.some(
+            (entry) => entry?.key === TEMPLATE_SELECTOR_DIALOG_KEY
+        );
+        const keysSig = dialogStack
+            .map((entry) => String(entry?.key || ""))
+            .join("|");
+        if (!force && isTemplateSelectorOpen === lastOpen && keysSig === lastKeysSig) {
+            return;
+        }
+        lastOpen = isTemplateSelectorOpen;
+        lastKeysSig = keysSig;
+        callback({
+            dialogStack,
+            isTemplateSelectorOpen,
+            store: dialogStore || null,
+        });
+    };
+
+    return observePiniaStore(
+        "dialog",
+        (store, shouldEmitImmediate) => {
+            let storeUnsub = null;
+            let actionUnsub = null;
+            if (typeof store.$subscribe === "function") {
+                storeUnsub = store.$subscribe(
+                    () => {
+                        emitFromDialogStore(store, false);
+                    },
+                    { detached: true }
+                );
+            }
+            if (typeof store.$onAction === "function") {
+                actionUnsub = store.$onAction(({ name, after }) => {
+                    if (watchedActions.has(name)) {
+                        after(() => emitFromDialogStore(store, false));
+                    }
+                }, true);
+            }
+            if (shouldEmitImmediate) {
+                emitFromDialogStore(store, true);
+            }
+            return () => {
+                try {
+                    if (typeof storeUnsub === "function") storeUnsub();
+                } catch (_) {}
+                try {
+                    if (typeof actionUnsub === "function") actionUnsub();
+                } catch (_) {}
+            };
+        },
+        { immediate }
+    );
+};
+
 export const dismissNativeErrorDialog = async () => {
     const executionErrorStore = await resolveExecutionErrorStore();
     if (!executionErrorStore || typeof executionErrorStore !== "object") {

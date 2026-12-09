@@ -12,6 +12,7 @@ import {
     subscribeMissingModels,
     subscribeExecutionErrors,
     subscribeRightSidePanel,
+    subscribeDialogStore,
     rebindPendingStoreSubscriptions,
     dismissNativeErrorDialog,
     forceRefreshModels,
@@ -7061,13 +7062,13 @@ app.registerExtension({
             };
 
             addMenuItem(
-                "Download to Comfy",
+                options.comfyLabel || "Download to Comfy",
                 "icon-[lucide--hard-drive-download]",
                 Boolean(options.comfyDisabled),
                 options.onComfyDownload
             );
             addMenuItem(
-                "Download to browser",
+                options.browserLabel || "Download to browser",
                 "icon-[lucide--globe]",
                 Boolean(options.browserDisabled),
                 options.onBrowserDownload
@@ -7188,6 +7189,45 @@ app.registerExtension({
                 }
                 .hf-native-split-chevron[data-state="open"] i {
                     rotate: 180deg;
+                }
+                .hf-template-row-split-group {
+                    grid-column: 3;
+                    grid-row: 1;
+                }
+                .hf-template-footer-split-group {
+                    height: 40px;
+                    border-radius: 8px;
+                }
+                .hf-template-footer-btn-part {
+                    background: var(--foreground, #ffffff);
+                    color: var(--background, #171718);
+                }
+                .hf-template-footer-btn-part:hover:not(:disabled) {
+                    opacity: 0.9;
+                }
+                .hf-template-footer-btn-part:focus-visible {
+                    outline: none;
+                    box-shadow: inset 0 0 0 2px var(--ring, #8a8a8a);
+                }
+                .hf-template-footer-btn-part:disabled {
+                    pointer-events: none;
+                    opacity: 0.5;
+                }
+                .hf-template-footer-split-group .hf-native-split-main,
+                .hf-template-footer-split-group .hf-native-split-chevron {
+                    font-size: 14px;
+                    font-weight: 500;
+                }
+                .hf-template-footer-split-group .hf-native-split-main {
+                    padding: 0 16px;
+                    gap: 8px;
+                }
+                .hf-template-footer-split-group .hf-native-split-chevron {
+                    width: 28px;
+                    border-left: 1px solid color-mix(in srgb, var(--background, #171718) 18%, transparent);
+                }
+                .hf-template-footer-split-group .hf-native-split-chevron i {
+                    color: var(--background, #171718);
                 }
             `;
             (document.head || document.documentElement).appendChild(style);
@@ -7536,33 +7576,44 @@ app.registerExtension({
             label,
             title,
             isFooterAll = false,
+            extraGroupClass = "",
+            partClass = NATIVE_SPLIT_BTN_PART_CLASS,
+            showIcon = isFooterAll,
+            useLabelSpan = isFooterAll,
+            chevronIconClass = "icon-[lucide--chevron-down] size-3 text-muted-foreground transition-transform duration-150",
             onMainClick,
             onDropdownRequest,
         }) => {
             const group = document.createElement("div");
             group.setAttribute("data-testid", groupTestId);
             group.setAttribute(NATIVE_DOWNLOAD_TO_COMFY_ATTR, "true");
-            group.className = isFooterAll
-                ? "hf-native-split-group hf-native-split-group-all"
-                : "hf-native-split-group";
+            group.className = [
+                "hf-native-split-group",
+                isFooterAll ? "hf-native-split-group-all" : "",
+                extraGroupClass,
+            ]
+                .filter(Boolean)
+                .join(" ");
 
             const mainBtn = document.createElement("button");
             mainBtn.type = "button";
             mainBtn.setAttribute("data-testid", mainTestId);
             mainBtn.setAttribute(NATIVE_DOWNLOAD_TO_COMFY_ATTR, "true");
-            mainBtn.className = `hf-native-split-main ${NATIVE_SPLIT_BTN_PART_CLASS}`;
+            mainBtn.className = `hf-native-split-main ${partClass}`.trim();
             mainBtn.dataset.hfDefaultLabel = label;
             if (title) mainBtn.title = title;
 
-            if (isFooterAll) {
-                const dlIcon = document.createElement("i");
-                dlIcon.className = "icon-[lucide--download] size-4 shrink-0";
-                dlIcon.setAttribute("aria-hidden", "true");
+            if (showIcon || useLabelSpan) {
+                if (showIcon) {
+                    const dlIcon = document.createElement("i");
+                    dlIcon.className = "icon-[lucide--download] size-4 shrink-0";
+                    dlIcon.setAttribute("aria-hidden", "true");
+                    mainBtn.appendChild(dlIcon);
+                }
                 const textSpan = document.createElement("span");
                 textSpan.setAttribute("data-hf-label", "true");
                 textSpan.className = "truncate";
                 textSpan.textContent = label;
-                mainBtn.appendChild(dlIcon);
                 mainBtn.appendChild(textSpan);
             } else {
                 mainBtn.textContent = label;
@@ -7574,9 +7625,9 @@ app.registerExtension({
             chevronBtn.setAttribute("aria-label", "Download options");
             chevronBtn.setAttribute("aria-haspopup", "menu");
             chevronBtn.setAttribute("aria-expanded", "false");
-            chevronBtn.className = `hf-native-split-chevron ${NATIVE_SPLIT_BTN_PART_CLASS}`;
+            chevronBtn.className = `hf-native-split-chevron ${partClass}`.trim();
             chevronBtn.innerHTML =
-                `<i class="icon-[lucide--chevron-down] size-3 text-muted-foreground transition-transform duration-150" aria-hidden="true"></i>`;
+                `<i class="${chevronIconClass}" aria-hidden="true"></i>`;
 
             mainBtn.addEventListener("click", (event) => {
                 event.preventDefault();
@@ -8089,6 +8140,406 @@ app.registerExtension({
                     }
                 })
                 .catch(() => {});
+        };
+
+        const recentlyTemplateQueuedModels = new Set();
+        let recentlyTemplateQueuedAt = 0;
+
+        const areAllItemsRecentlyTemplateQueued = (items = []) => {
+            if (
+                !Array.isArray(items) ||
+                !items.length ||
+                recentlyTemplateQueuedModels.size === 0 ||
+                Date.now() - recentlyTemplateQueuedAt >= 15000
+            ) {
+                return false;
+            }
+            return items.every((item) => {
+                const base = getPathBasename(
+                    item?.name || item?.filename || item?.requested_path || ""
+                ).toLowerCase();
+                return Boolean(base && recentlyTemplateQueuedModels.has(base));
+            });
+        };
+
+        const captureSynchronousBrowserDownloads = (fn) => {
+            const captured = [];
+            const proto = typeof HTMLAnchorElement !== "undefined" ? HTMLAnchorElement.prototype : null;
+            const origClick = proto?.click;
+            if (typeof origClick !== "function") {
+                fn();
+                return captured;
+            }
+            proto.click = function () {
+                try {
+                    const href = String(this?.href || "").trim();
+                    if (
+                        this instanceof HTMLAnchorElement &&
+                        !this.isConnected &&
+                        /^https?:\/\//i.test(href)
+                    ) {
+                        captured.push({
+                            url: href,
+                            filename: String(this.download || "").trim(),
+                        });
+                        return;
+                    }
+                } catch (_) {}
+                return origClick.apply(this, arguments);
+            };
+            try {
+                fn();
+            } finally {
+                proto.click = origClick;
+            }
+            return captured;
+        };
+
+        const reverseTemplateCategoryLabel = (description) => {
+            const head = String(description || "").split("·")[0].trim().toLowerCase();
+            if (!head || head === "models") return "";
+            if (head === "diffusion") return "diffusion_models";
+            return head.replace(/\s+/g, "_");
+        };
+
+        const buildTemplateQueueItem = (captured, fallbackName = "", folderHint = "") => {
+            const rawName = String(captured?.filename || fallbackName || "").trim();
+            if (!rawName && !captured?.url) return null;
+            const catalogMatch =
+                (rawName ? lookupResolvedCatalogModel(rawName) : null) ||
+                (fallbackName ? lookupResolvedCatalogModel(fallbackName) : null);
+            const url = String(captured?.url || catalogMatch?.url || "").trim();
+            if (!url) return null;
+            const filename =
+                getPathBasename(catalogMatch?.filename || rawName || fallbackName) || rawName || fallbackName;
+            const folder = String(
+                folderHint ||
+                catalogMatch?.folder ||
+                inferSuggestedFolderFromRunHookSignals({
+                    filename: rawName || filename,
+                    requested_path: rawName || filename,
+                    requestedPath: rawName || filename,
+                }) ||
+                "checkpoints"
+            ).trim();
+            const sizeBytes = Number(catalogMatch?.sizeBytes || 0) || 0;
+            const lockedFolder = String(folderHint || catalogMatch?.folder || "").trim();
+            return {
+                filename,
+                target_filename: filename,
+                display_name: rawName || filename,
+                requested_path: rawName || filename,
+                url,
+                folder,
+                sizeBytes,
+                folder_locked: Boolean(lockedFolder),
+                locked_folder: lockedFolder,
+            };
+        };
+
+        const injectTemplateDetailDownloadButtons = () => {
+            const detailEl = document.querySelector('[data-testid="template-workflow-detail"]');
+            if (!detailEl) return;
+
+            ensureNativeSidebarStyles();
+
+            const rowFolderByName = new Map();
+            let downloadableRowCount = 0;
+
+            const listItems = Array.from(detailEl.querySelectorAll("li"));
+            for (const li of listItems) {
+                const candidateButtons = Array.from(
+                    li.querySelectorAll(`button:not([${NATIVE_DOWNLOAD_TO_COMFY_ATTR}])`)
+                );
+                const nativeRowBtn = candidateButtons.find((btn) =>
+                    Boolean(btn.querySelector('[class*="tabler--download"]'))
+                );
+                let rowSplit = li.querySelector('[data-testid="hf-template-row-download-split"]');
+
+                if (!nativeRowBtn) {
+                    if (rowSplit) rowSplit.remove();
+                    continue;
+                }
+
+                downloadableRowCount += 1;
+                const nameEl = li.querySelector("span.truncate.text-sm");
+                const descEl = li.querySelector("span.truncate.text-xs");
+                const rowName = String(
+                    nameEl?.getAttribute("title") || nameEl?.textContent || ""
+                ).trim();
+                const rowDesc = String(
+                    descEl?.getAttribute("title") || descEl?.textContent || ""
+                ).trim();
+                const folderHint = reverseTemplateCategoryLabel(rowDesc);
+
+                if (rowName) {
+                    rowFolderByName.set(rowName.toLowerCase(), folderHint);
+                    const baseLower = getPathBasename(rowName).toLowerCase();
+                    if (baseLower) rowFolderByName.set(baseLower, folderHint);
+                }
+
+                nativeRowBtn.classList.add("hf-native-hidden-download");
+
+                if (!rowSplit) {
+                    const created = createNativeSplitButtonGroup({
+                        groupTestId: "hf-template-row-download-split",
+                        mainTestId: "hf-template-row-download-to-comfy",
+                        chevronTestId: "hf-template-row-download-split-trigger",
+                        label: "Download",
+                        title: folderHint
+                            ? `Download ${rowName || "model"} to ComfyUI (models/${folderHint})`
+                            : `Download ${rowName || "model"} to ComfyUI`,
+                        extraGroupClass: "hf-template-row-split-group",
+                        onMainClick: (btn) => {
+                            const currentNativeBtn = rowSplit?._hfNativeRowBtn;
+                            const currentRowName = rowSplit?._hfRowName || "";
+                            const currentFolderHint = rowSplit?._hfFolderHint || "";
+                            const captured = currentNativeBtn
+                                ? captureSynchronousBrowserDownloads(() => currentNativeBtn.click())
+                                : [];
+                            const item = buildTemplateQueueItem(
+                                captured[0] || null,
+                                currentRowName,
+                                currentFolderHint
+                            );
+                            if (!item) {
+                                showToast({
+                                    severity: "warn",
+                                    summary: "No download URL",
+                                    detail: "No resolved download link found for this template model.",
+                                    life: 3500,
+                                });
+                                return;
+                            }
+                            void queueModelsToComfyBackend([item], btn, "Download");
+                        },
+                        onDropdownRequest: (groupEl, chevronEl, mainEl) => {
+                            const currentNativeBtn = groupEl?._hfNativeRowBtn || null;
+                            openNativeSplitDropdown(groupEl, chevronEl, {
+                                comfyDisabled: mainEl.disabled,
+                                browserDisabled: !currentNativeBtn || currentNativeBtn.disabled,
+                                onComfyDownload: () => {
+                                    mainEl.click();
+                                },
+                                onBrowserDownload: () => {
+                                    if (currentNativeBtn && typeof currentNativeBtn.click === "function") {
+                                        currentNativeBtn.click();
+                                    }
+                                },
+                            });
+                        },
+                    });
+                    rowSplit = created.group;
+                    nativeRowBtn.insertAdjacentElement("beforebegin", rowSplit);
+                } else if (rowSplit.nextElementSibling !== nativeRowBtn) {
+                    nativeRowBtn.insertAdjacentElement("beforebegin", rowSplit);
+                }
+
+                rowSplit._hfNativeRowBtn = nativeRowBtn;
+                rowSplit._hfRowName = rowName;
+                rowSplit._hfFolderHint = folderHint;
+            }
+
+            const footer = detailEl.querySelector("footer");
+            if (!footer) return;
+
+            const nativeFooterButtons = Array.from(
+                footer.querySelectorAll(`button:not([${NATIVE_DOWNLOAD_TO_COMFY_ATTR}])`)
+            );
+            let footerSplit = footer.querySelector('[data-testid="hf-template-download-open-split"]');
+
+            if (nativeFooterButtons.length < 2) {
+                if (footerSplit) footerSplit.remove();
+                return;
+            }
+
+            const nativeFooterBtn = nativeFooterButtons[nativeFooterButtons.length - 1];
+            if (downloadableRowCount === 0) {
+                if (footerSplit) footerSplit.remove();
+                nativeFooterBtn.classList.remove("hf-native-hidden-download");
+                return;
+            }
+
+            const footerLabel =
+                String(nativeFooterBtn.textContent || "").trim() || "Download assets & open";
+            const footerDisabled = Boolean(nativeFooterBtn.disabled);
+
+            nativeFooterBtn.classList.add("hf-native-hidden-download");
+
+            const runTemplateFooterComfyDownload = (groupEl) => {
+                const targetNativeBtn = groupEl?._hfNativeFooterBtn;
+                const folderMap = groupEl?._hfRowFolderByName;
+                if (!targetNativeBtn || targetNativeBtn.disabled) return;
+                const captured = captureSynchronousBrowserDownloads(() => targetNativeBtn.click());
+                if (!captured.length) return;
+                const queueItems = [];
+                for (const entry of captured) {
+                    const nameLower = String(entry.filename || "").trim().toLowerCase();
+                    const baseLower = getPathBasename(entry.filename || "").toLowerCase();
+                    const hint =
+                        (folderMap && (folderMap.get(nameLower) || folderMap.get(baseLower))) || "";
+                    const item = buildTemplateQueueItem(entry, entry.filename, hint);
+                    if (item) queueItems.push(item);
+                }
+                if (!queueItems.length) return;
+                recentlyTemplateQueuedModels.clear();
+                for (const item of queueItems) {
+                    const base = getPathBasename(item.filename || item.requested_path || "").toLowerCase();
+                    if (base) recentlyTemplateQueuedModels.add(base);
+                }
+                recentlyTemplateQueuedAt = Date.now();
+                void queueModelsToComfyBackend(queueItems, null, "");
+            };
+
+            if (!footerSplit) {
+                const createdFooter = createNativeSplitButtonGroup({
+                    groupTestId: "hf-template-download-open-split",
+                    mainTestId: "hf-template-download-open-to-comfy",
+                    chevronTestId: "hf-template-download-open-split-trigger",
+                    label: footerLabel,
+                    title: "Download missing models to ComfyUI and open template",
+                    extraGroupClass: "hf-template-footer-split-group",
+                    partClass: "hf-template-footer-btn-part",
+                    showIcon: false,
+                    useLabelSpan: true,
+                    chevronIconClass: "icon-[lucide--chevron-down] size-3.5 transition-transform duration-150",
+                    onMainClick: () => {
+                        runTemplateFooterComfyDownload(footerSplit);
+                    },
+                    onDropdownRequest: (groupEl, chevronEl, mainEl) => {
+                        const targetNativeBtn = groupEl?._hfNativeFooterBtn || null;
+                        openNativeSplitDropdown(groupEl, chevronEl, {
+                            comfyLabel: "Download to Comfy & open",
+                            browserLabel: "Download to browser & open",
+                            comfyDisabled: mainEl.disabled,
+                            browserDisabled: !targetNativeBtn || targetNativeBtn.disabled,
+                            onComfyDownload: () => {
+                                runTemplateFooterComfyDownload(groupEl);
+                            },
+                            onBrowserDownload: () => {
+                                if (targetNativeBtn && typeof targetNativeBtn.click === "function") {
+                                    targetNativeBtn.click();
+                                }
+                            },
+                        });
+                    },
+                });
+                footerSplit = createdFooter.group;
+                nativeFooterBtn.insertAdjacentElement("beforebegin", footerSplit);
+            } else if (footerSplit.nextElementSibling !== nativeFooterBtn) {
+                nativeFooterBtn.insertAdjacentElement("beforebegin", footerSplit);
+            }
+
+            footerSplit._hfNativeFooterBtn = nativeFooterBtn;
+            footerSplit._hfRowFolderByName = rowFolderByName;
+
+            const footerMainEl = footerSplit.querySelector(
+                '[data-testid="hf-template-download-open-to-comfy"]'
+            );
+            const footerChevronEl = footerSplit.querySelector(
+                '[data-testid="hf-template-download-open-split-trigger"]'
+            );
+            if (footerMainEl) {
+                footerMainEl.disabled = footerDisabled;
+                setNativeMainButtonLabel(footerMainEl, footerLabel);
+            }
+            if (footerChevronEl) {
+                footerChevronEl.disabled = footerDisabled;
+            }
+        };
+
+        let templateSelectorObserver = null;
+        let templateSelectorObserverTarget = null;
+        let templateSelectorAttachRaf = 0;
+        let templateSelectorInjectRaf = 0;
+
+        const findTemplateSelectorDialogRoot = () => {
+            const detailEl = document.querySelector('[data-testid="template-workflow-detail"]');
+            if (detailEl) {
+                return detailEl.closest('[role="dialog"], .p-dialog') || detailEl.parentElement || detailEl;
+            }
+            const filterBar = document.querySelector('[data-testid="template-filter-bar"]');
+            if (filterBar) {
+                return filterBar.closest('[role="dialog"], .p-dialog') || filterBar.parentElement || null;
+            }
+            return null;
+        };
+
+        const scheduleTemplateDetailInjection = () => {
+            if (templateSelectorInjectRaf || typeof requestAnimationFrame !== "function") {
+                if (typeof requestAnimationFrame !== "function") {
+                    injectTemplateDetailDownloadButtons();
+                }
+                return;
+            }
+            templateSelectorInjectRaf = requestAnimationFrame(() => {
+                templateSelectorInjectRaf = 0;
+                injectTemplateDetailDownloadButtons();
+            });
+        };
+
+        const disconnectTemplateSelectorObserver = () => {
+            if (templateSelectorAttachRaf && typeof cancelAnimationFrame === "function") {
+                cancelAnimationFrame(templateSelectorAttachRaf);
+                templateSelectorAttachRaf = 0;
+            }
+            if (templateSelectorInjectRaf && typeof cancelAnimationFrame === "function") {
+                cancelAnimationFrame(templateSelectorInjectRaf);
+                templateSelectorInjectRaf = 0;
+            }
+            if (templateSelectorObserver) {
+                try {
+                    templateSelectorObserver.disconnect();
+                } catch (_) {}
+            }
+            templateSelectorObserverTarget = null;
+            closeNativeSplitDropdown();
+        };
+
+        const attachTemplateSelectorObserver = (attempt = 0) => {
+            const target = findTemplateSelectorDialogRoot();
+            if (!target || target === document.body || target === document.documentElement) {
+                if (attempt < 24 && typeof requestAnimationFrame === "function") {
+                    templateSelectorAttachRaf = requestAnimationFrame(() => {
+                        templateSelectorAttachRaf = 0;
+                        attachTemplateSelectorObserver(attempt + 1);
+                    });
+                }
+                return;
+            }
+            if (templateSelectorObserverTarget === target && templateSelectorObserver) {
+                scheduleTemplateDetailInjection();
+                return;
+            }
+            if (templateSelectorObserver) {
+                try {
+                    templateSelectorObserver.disconnect();
+                } catch (_) {}
+            }
+            if (typeof MutationObserver !== "undefined") {
+                if (!templateSelectorObserver) {
+                    templateSelectorObserver = new MutationObserver(() => {
+                        scheduleTemplateDetailInjection();
+                    });
+                }
+                templateSelectorObserver.observe(target, {
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ["disabled"],
+                    characterData: true,
+                });
+                templateSelectorObserverTarget = target;
+            }
+            scheduleTemplateDetailInjection();
+        };
+
+        const syncTemplateSelectorDialogObserver = (isOpen) => {
+            if (!isOpen) {
+                disconnectTemplateSelectorObserver();
+                return;
+            }
+            attachTemplateSelectorObserver(0);
         };
 
         const injectButtonsIntoMissingModelsDialogs = (root = document) => {
@@ -9810,6 +10261,11 @@ app.registerExtension({
             clearMissingModelNodeHighlights(activeWorkflowOpenCandidates);
             void clearModelValidationErrorsFromFrontendState();
 
+            if (areAllItemsRecentlyTemplateQueued(activeWorkflowOpenCandidates)) {
+                workflowOpenTriggeredForCurrentLoad = true;
+                return false;
+            }
+
             const frontendMissingEntries =
                 await createRunHookFallbackMissingModelsFromFrontendStore(activeWorkflowOpenCandidates);
             if (myGen !== currentWorkflowLoadGeneration) {
@@ -10180,6 +10636,10 @@ app.registerExtension({
                 }
 
                 handleNativeMissingCandidates(list);
+            }, { immediate: true });
+
+            subscribeDialogStore(({ isTemplateSelectorOpen }) => {
+                syncTemplateSelectorDialogObserver(Boolean(isTemplateSelectorOpen));
             }, { immediate: true });
 
             subscribeRightSidePanel(() => {

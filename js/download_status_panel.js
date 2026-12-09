@@ -72,12 +72,14 @@ app.registerExtension({
         let filterBarEl = null;
         let listBody = null;
         let headerTitleEl = null;
+        let headerControlsEl = null;
         let pauseAllBtn = null;
         let cancelAllBtn = null;
         let expandBtn = null;
         let minimizeBtn = null;
         let footer = null;
         let footerStatsEl = null;
+        let footerActionsEl = null;
         let clearFinishedBtn = null;
         let dismissAllBtn = null;
         let lastRenderedDownloads = {};
@@ -141,6 +143,23 @@ app.registerExtension({
                     expandBtn.title = "View all downloads";
                 }
                 expandBtn.setAttribute("aria-label", expandBtn.title);
+            }
+            if (pauseAllBtn && cancelAllBtn && headerControlsEl && footerActionsEl) {
+                if (expandedMode) {
+                    if (pauseAllBtn.parentElement !== headerControlsEl) {
+                        headerControlsEl.insertBefore(pauseAllBtn, expandBtn || null);
+                    }
+                    if (cancelAllBtn.parentElement !== headerControlsEl) {
+                        headerControlsEl.insertBefore(cancelAllBtn, expandBtn || null);
+                    }
+                } else {
+                    if (pauseAllBtn.parentElement !== footerActionsEl) {
+                        footerActionsEl.insertBefore(pauseAllBtn, clearFinishedBtn || null);
+                    }
+                    if (cancelAllBtn.parentElement !== footerActionsEl) {
+                        footerActionsEl.insertBefore(cancelAllBtn, clearFinishedBtn || null);
+                    }
+                }
             }
 
             if (!visible) {
@@ -991,7 +1010,8 @@ app.registerExtension({
                     display: none;
                     align-items: center;
                     justify-content: flex-end;
-                    gap: 8px;
+                    flex-wrap: wrap;
+                    gap: 6px;
                     padding: 0 12px 12px 12px;
                     background: transparent;
                     flex-shrink: 0;
@@ -1003,6 +1023,7 @@ app.registerExtension({
                 #${PANEL_ID}.is-expanded .hf-downloader-footer {
                     display: flex;
                     justify-content: space-between;
+                    flex-wrap: nowrap;
                     padding: 12px 24px 16px 24px;
                     border-top: 1px solid var(--hf-dl-divider);
                     margin-top: auto;
@@ -1024,7 +1045,15 @@ app.registerExtension({
                 #${PANEL_ID} .hf-dlm-footer-actions {
                     display: inline-flex;
                     align-items: center;
-                    gap: 8px;
+                    justify-content: flex-end;
+                    flex-wrap: wrap;
+                    gap: 6px;
+                }
+                #${PANEL_ID} .hf-dlm-footer-actions .hf-queue-action-pill {
+                    height: 28px;
+                    padding: 0 10px;
+                    font-size: 12px;
+                    gap: 5px;
                 }
                 #${PANEL_ID} .hf-downloader-footer-btn {
                     display: inline-flex;
@@ -1296,6 +1325,7 @@ app.registerExtension({
 
             const controls = document.createElement("div");
             controls.className = "hf-queue-header-controls";
+            headerControlsEl = controls;
 
             pauseAllBtn = document.createElement("button");
             pauseAllBtn.type = "button";
@@ -1367,6 +1397,7 @@ app.registerExtension({
 
             const footerActions = document.createElement("div");
             footerActions.className = "hf-dlm-footer-actions";
+            footerActionsEl = footerActions;
 
             clearFinishedBtn = document.createElement("button");
             clearFinishedBtn.type = "button";
@@ -1390,6 +1421,11 @@ app.registerExtension({
             footerActions.appendChild(dismissAllBtn);
             footer.appendChild(footerStatsEl);
             footer.appendChild(footerActions);
+
+            if (pauseAllBtn && cancelAllBtn && footerActionsEl && !expandedMode) {
+                footerActionsEl.insertBefore(pauseAllBtn, clearFinishedBtn);
+                footerActionsEl.insertBefore(cancelAllBtn, clearFinishedBtn);
+            }
 
             panel.appendChild(header);
             panel.appendChild(filterBarEl);
@@ -1915,6 +1951,9 @@ app.registerExtension({
             } else if (info.status === "interrupted") {
                 compactKey = "interrupted";
                 compactHtml = `<i class="icon-[lucide--pause-circle] size-3.5" style="color: var(--hf-dl-warning)"></i>`;
+            } else if (info.status === "queued") {
+                compactKey = "queued";
+                compactHtml = `<i class="icon-[lucide--clock] size-3.5" style="color: var(--hf-dl-muted)"></i>`;
             }
             if (refs.compactIconKey !== compactKey) {
                 refs.compactIconKey = compactKey;
@@ -2349,8 +2388,9 @@ app.registerExtension({
                 }
             }
 
+            const showPauseAll = expandedMode || pausableCount >= 2 || pausedCount >= 2;
+            const showCancelAll = cancelableCount > 0 && (expandedMode || cancelableCount >= 2);
             if (pauseAllBtn) {
-                const showPauseAll = expandedMode || pausableCount >= 2 || pausedCount >= 2;
                 const nextAllMode = !showPauseAll
                     ? "none"
                     : pausableCount > 0
@@ -2379,7 +2419,6 @@ app.registerExtension({
             }
 
             if (cancelAllBtn) {
-                const showCancelAll = cancelableCount > 0 && (expandedMode || cancelableCount >= 2);
                 cancelAllBtn.style.display = showCancelAll ? "inline-flex" : "none";
             }
 
@@ -2391,6 +2430,7 @@ app.registerExtension({
 
             const showClearFinished = !hasFailed && hasClearableFinished;
             const showDismissAll = hasNonActive && (hasFailed || !hasClearableFinished);
+            const showCompactBulk = !expandedMode && (showPauseAll || showCancelAll);
 
             if (clearFinishedBtn) {
                 clearFinishedBtn.style.display = showClearFinished ? "inline-flex" : "none";
@@ -2417,7 +2457,7 @@ app.registerExtension({
                     footerStatsEl.appendChild(span);
                 });
             }
-            footer?.classList.toggle("visible", expandedMode || showClearFinished || showDismissAll);
+            footer?.classList.toggle("visible", expandedMode || showClearFinished || showDismissAll || showCompactBulk);
 
             const order = {
                 failed: 0,
