@@ -2570,6 +2570,13 @@ app.registerExtension({
             if (!data || typeof data !== "object") return;
             const downloads = data.downloads || {};
             const backupTasks = data.backup_tasks || {};
+            if (typeof window !== "undefined") {
+                if (!window.hfDownloader) {
+                    window.hfDownloader = {};
+                }
+                window.hfDownloader.downloadsSnapshot = { ...downloads };
+                window.hfDownloader.downloadsSnapshotLoaded = true;
+            }
             const completedPaths = [];
             for (const [id, info] of Object.entries(downloads)) {
                 if (info && DISK_READY_STATUSES.has(toUiStatus(info.status)) && !processedDownloadIds.has(id)) {
@@ -2589,9 +2596,13 @@ app.registerExtension({
                 }
             }
 
+            const openAutoDownloadDlg = document.getElementById("auto-download-dialog");
+            if (openAutoDownloadDlg && typeof openAutoDownloadDlg.__hfPruneActiveDownloads === "function") {
+                openAutoDownloadDlg.__hfPruneActiveDownloads(downloads);
+            }
+
             if (completedPaths.length > 0) {
                 try {
-                    const openAutoDownloadDlg = document.getElementById("auto-download-dialog");
                     if (openAutoDownloadDlg && typeof openAutoDownloadDlg.__hfPruneCompletedModels === "function") {
                         openAutoDownloadDlg.__hfPruneCompletedModels(completedPaths);
                     }

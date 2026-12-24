@@ -2592,6 +2592,241 @@ app.registerExtension({
             return `file|${folder}|${filename}`;
         };
 
+        const ACTIVE_DOWNLOAD_STATUSES = new Set([
+            "queued",
+            "downloading",
+            "pausing",
+            "paused",
+            "copying",
+            "verifying",
+            "cleaning_cache",
+            "finalizing",
+        ]);
+
+        const normalizeModelFolderKey = (folder) => {
+            let f = String(folder || "").trim().replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
+            if (f.startsWith("models/")) {
+                f = f.slice("models/".length);
+            }
+            return f;
+        };
+
+        const canonicalizeModelDestinationPath = (folder, rawPath) => {
+            const f = normalizeModelFolderKey(folder);
+            let p = String(rawPath || "").trim().replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
+            if (!p) return "";
+
+            const padded = `/${p}`;
+            const modelsMarker = "/models/";
+            const markerIdx = padded.indexOf(modelsMarker);
+            if (markerIdx !== -1) {
+                const tail = padded.slice(markerIdx + modelsMarker.length).replace(/^\/+|\/+$/g, "");
+                if (tail) return tail;
+            }
+
+            if (p.startsWith("models/")) {
+                p = p.slice("models/".length);
+            }
+            if (!f) return p;
+            if (p === f || p.startsWith(`${f}/`)) return p;
+
+            const slashIdx = p.lastIndexOf("/");
+            if (slashIdx === -1) {
+                return `${f}/${p}`;
+            }
+            const pDir = p.slice(0, slashIdx);
+            const pBase = p.slice(slashIdx + 1);
+            if (f === pDir || f.endsWith(`/${pDir}`)) {
+                return `${f}/${pBase}`;
+            }
+            return `${f}/${p}`;
+        };
+
+        const collectActiveDownloadTargets = (downloadsMap) => {
+            const paths = new Set();
+            const bareNames = new Set();
+            const folders = new Set();
+            const destKeys = new Set();
+
+            if (!downloadsMap || typeof downloadsMap !== "object") {
+                return { paths, bareNames, folders, destKeys };
+            }
+
+            for (const info of Object.values(downloadsMap)) {
+                if (!info || typeof info !== "object") continue;
+                const status = String(info.status || "").trim().toLowerCase();
+                if (!ACTIVE_DOWNLOAD_STATUSES.has(status)) continue;
+
+                const mode = String(info.download_mode || "file").trim().toLowerCase();
+                const destKey = String(info.destination_key || "").trim().toLowerCase();
+                const retryPayload = info.retry_payload && typeof info.retry_payload === "object"
+                    ? info.retry_payload
+                    : {};
+                const folder = String(info.folder || retryPayload.folder || "").trim();
+
+                if (mode === "folder") {
+                    const normFolder = normalizeModelFolderKey(folder);
+                    if (normFolder) folders.add(normFolder);
+                    if (destKey) destKeys.add(destKey);
+                    continue;
+                }
+
+                let matchedSpecific = false;
+                if (destKey.startsWith("file|")) {
+                    const parts = destKey.split("|");
+                    if (parts.length >= 3) {
+                        const dkFolder = parts[1];
+                        const dkFile = parts.slice(2).join("|");
+                        if (dkFile) {
+                            const canonicalDk = canonicalizeModelDestinationPath(dkFolder, dkFile);
+                            if (canonicalDk) {
+                                paths.add(canonicalDk);
+                                matchedSpecific = true;
+                            }
+                        }
+                    }
+                }
+
+                const diskPath = String(info.path || "").trim();
+                if (diskPath) {
+                    const canonicalDisk = canonicalizeModelDestinationPath("", diskPath);
+                    if (canonicalDisk) {
+                        paths.add(canonicalDisk);
+                        matchedSpecific = true;
+                    }
+                }
+
+                if (!matchedSpecific) {
+                    const explicitTarget = String(info.target_filename || retryPayload.target_filename || "").trim();
+                    const nameHint =
+                        explicitTarget ||
+                        String(info.filename || "").trim() ||
+                        String(info.requested_path || "").trim() ||
+                        String(info.display_name || "").trim();
+                    if (folder && nameHint) {
+                        const rel = explicitTarget ? getPathBasename(nameHint) : nameHint;
+                        const canonical = canonicalizeModelDestinationPath(folder, rel);
+                        if (canonical) paths.add(canonical);
+                    } else if (nameHint) {
+                        const normHint = canonicalizeModelDestinationPath("", nameHint);
+                        if (normHint.includes("/")) {
+                            paths.add(normHint);
+                        } else if (normHint) {
+                            bareNames.add(getPathBasename(normHint).toLowerCase());
+                        }
+                    }
+                }
+            }
+
+            return { paths, bareNames, folders, destKeys };
+        };
+
+        const isEntryMatchedByActiveDownloads = (entry, targets) => {
+            if (!entry || typeof entry !== "object" || !targets) return false;
+            const hasAny =
+                targets.paths.size > 0 ||
+                targets.bareNames.size > 0 ||
+                targets.folders.size > 0 ||
+                targets.destKeys.size > 0;
+            if (!hasAny) return false;
+
+            const mode = String(entry.download_mode || "file").trim().toLowerCase();
+            const folder = String(
+                entry.locked_folder ||
+                entry.folder ||
+                entry.suggested_folder ||
+                entry.directory ||
+                ""
+            ).trim();
+
+            if (mode === "folder") {
+                const normFolder = normalizeModelFolderKey(folder);
+                if (normFolder && targets.folders.has(normFolder)) return true;
+                const repoId = String(entry.repo_id || "").trim().toLowerCase();
+                const url = String(entry.url || "").trim().toLowerCase();
+                return targets.destKeys.has(`folder|${normFolder}|${repoId}|${url}`);
+            }
+
+            const rawPath = String(
+                entry.requested_path ||
+                entry.requestedPath ||
+                entry.filename ||
+                entry.name ||
+                entry.display_name ||
+                ""
+            ).trim();
+            if (!rawPath) return false;
+
+            const canonicalEntry = canonicalizeModelDestinationPath(folder, rawPath);
+            if (!canonicalEntry) return false;
+            if (targets.paths.has(canonicalEntry)) return true;
+
+            const base = getPathBasename(canonicalEntry).toLowerCase();
+            if (base && targets.bareNames.has(base)) return true;
+
+            if (!folder && !canonicalEntry.includes("/") && base) {
+                const suffix = `/${base}`;
+                for (const activePath of targets.paths) {
+                    if (activePath.endsWith(suffix)) return true;
+                }
+            }
+
+            return false;
+        };
+
+        const getCachedDownloadsSnapshot = () => {
+            const snap = typeof window !== "undefined" ? window?.hfDownloader?.downloadsSnapshot : null;
+            return snap && typeof snap === "object" ? snap : null;
+        };
+
+        const fetchActiveDownloadsSnapshot = async (timeoutMs = 1500) => {
+            if (typeof window !== "undefined" && window?.hfDownloader?.downloadsSnapshotLoaded && window?.hfDownloader?.downloadsSnapshot) {
+                return window.hfDownloader.downloadsSnapshot;
+            }
+            const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+            const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+            try {
+                const resp = api && typeof api.fetchApi === "function"
+                    ? await api.fetchApi("/download_status", { signal: controller?.signal })
+                    : await fetch("/download_status", { signal: controller?.signal });
+                if (resp && resp.status === 200) {
+                    const data = await resp.json();
+                    const downloads = data && typeof data.downloads === "object" && data.downloads ? data.downloads : {};
+                    if (typeof window !== "undefined") {
+                        if (!window.hfDownloader) window.hfDownloader = {};
+                        window.hfDownloader.downloadsSnapshot = { ...downloads };
+                        window.hfDownloader.downloadsSnapshotLoaded = true;
+                    }
+                    return downloads;
+                }
+            } catch (_) {
+                // Fall back to whatever cached snapshot we have.
+            } finally {
+                if (timer) clearTimeout(timer);
+            }
+            return getCachedDownloadsSnapshot();
+        };
+
+        const filterOutActiveDownloads = (entries = [], downloadsMap = getCachedDownloadsSnapshot()) => {
+            if (!Array.isArray(entries) || !entries.length) return [];
+            const targets = collectActiveDownloadTargets(downloadsMap);
+            if (
+                !targets.paths.size &&
+                !targets.bareNames.size &&
+                !targets.folders.size &&
+                !targets.destKeys.size
+            ) {
+                return entries;
+            }
+            return entries.filter((entry) => !isEntryMatchedByActiveDownloads(entry, targets));
+        };
+
+        const filterOutActiveDownloadsAsync = async (entries = []) => {
+            if (!Array.isArray(entries) || !entries.length) return [];
+            const snapshot = await fetchActiveDownloadsSnapshot();
+            return filterOutActiveDownloads(entries, snapshot);
+        };
+
         const getMissingEntryMergeScore = (entry) => {
             const nodeLabel = [
                 String(entry?.node_title || ""),
@@ -4998,9 +5233,11 @@ app.registerExtension({
             panel.appendChild(headerWrap);
             panel.appendChild(createNativeOverlayCloseButton("hf-model-results-dismiss", () => closeDialog(true)));
 
-            const rawMissingModels = coalesceMissingEntriesByDestination(
+            const coalescedMissingModels = coalesceMissingEntriesByDestination(
                 Array.isArray(data.missing) ? [...data.missing] : []
             );
+            const rawMissingModels = filterOutActiveDownloads(coalescedMissingModels);
+            const filteredByActiveDownloads = coalescedMissingModels.length > rawMissingModels.length;
             const {
                 repoFolderMissing: repoFolderMissingModelsRaw,
                 curatedMissing: curatedMissingModelsRaw,
@@ -5033,7 +5270,7 @@ app.registerExtension({
             if (frontendMissingCandidates.length) {
                 void applyResolvedFrontendMissingModelState(
                     frontendMissingCandidates,
-                    rawMissingModels,
+                    coalescedMissingModels,
                     mismatchModels
                 );
             }
@@ -5053,9 +5290,10 @@ app.registerExtension({
                 missingModels.length;
 
             if (
-                options?.triggeredByWorkflowOpen &&
                 totalMissingCount === 0 &&
-                mismatchModels.length === 0
+                mismatchModels.length === 0 &&
+                (options?.triggeredByWorkflowOpen || filteredByActiveDownloads) &&
+                !options?.triggeredByRunHook
             ) {
                 return;
             }
@@ -5065,6 +5303,15 @@ app.registerExtension({
                 totalMissingCount === 0 &&
                 mismatchModels.length === 0
             ) {
+                if (filteredByActiveDownloads) {
+                    showToast({
+                        severity: "info",
+                        summary: "Downloads in progress",
+                        detail: "Missing models for this workflow are already downloading.",
+                        life: 3200,
+                    });
+                    return;
+                }
                 void clearModelValidationErrorsFromFrontendState();
                 showToast({
                     severity: "success",
@@ -6064,6 +6311,49 @@ app.registerExtension({
                 updateDownloadButtonState();
             };
 
+            dlg.__hfPruneActiveDownloads = (downloadsMap = null) => {
+                if (!dlg.isConnected) return;
+                const targets = collectActiveDownloadTargets(downloadsMap || getCachedDownloadsSnapshot());
+                if (
+                    !targets.paths.size &&
+                    !targets.bareNames.size &&
+                    !targets.folders.size &&
+                    !targets.destKeys.size
+                ) {
+                    return;
+                }
+
+                let removed = 0;
+                for (let i = rowInputs.length - 1; i >= 0; i -= 1) {
+                    const row = rowInputs[i];
+                    const candidate = {
+                        download_mode: row.downloadMode,
+                        folder: String(row.folderInput?.value || row.lockedFolder || "").trim(),
+                        locked_folder: row.lockedFolder || "",
+                        requested_path: row.requestedPath || row.filename || "",
+                        filename: row.filename || "",
+                        display_name: row.displayName || "",
+                        url: String(row.urlInput?.value || row.resolvedUrl || "").trim(),
+                    };
+                    if (!isEntryMatchedByActiveDownloads(candidate, targets)) continue;
+                    try {
+                        row.folderPicker?.destroy?.();
+                    } catch (_) {}
+                    row.rowWrapper?.remove?.();
+                    rowInputs.splice(i, 1);
+                    removed += 1;
+                }
+                if (removed === 0) return;
+
+                if (rowInputs.length === 0 && mismatchModels.length === 0) {
+                    closeDialog();
+                    return;
+                }
+                updateSummaryLine();
+                renderDialogGatedBanner();
+                updateDownloadButtonState();
+            };
+
             const collectLiveGraphLoaderModelValues = (graph = null) => {
                 const rootGraph = graph || app?.rootGraph || app?.graph;
                 const referencedNames = new Set();
@@ -6241,8 +6531,10 @@ app.registerExtension({
                     if (getLiveLoaderModelState().signature !== expectedSignature) {
                         return;
                     }
-                    nextData.missing = coalesceMissingEntriesByDestination(
-                        Array.isArray(nextData?.missing) ? nextData.missing : []
+                    nextData.missing = filterOutActiveDownloads(
+                        coalesceMissingEntriesByDestination(
+                            Array.isArray(nextData?.missing) ? nextData.missing : []
+                        )
                     );
                     const nextRawMismatches = Array.isArray(nextData?.mismatches)
                         ? [...nextData.mismatches]
@@ -6465,11 +6757,27 @@ app.registerExtension({
                     preResolvedFrontendMissing.length > 0 &&
                     preResolvedFrontendMissing.every((entry) => Boolean(String(entry?.url || "").trim()))
                 ) {
+                    const activeFilteredFastPath = await filterOutActiveDownloadsAsync(preResolvedFrontendMissing);
+                    if (aborted || myLoadGeneration !== currentWorkflowLoadGeneration) {
+                        cancelCurrentScan();
+                        return;
+                    }
+                    if (!activeFilteredFastPath.length) {
+                        if (options?.triggeredByRunHook) {
+                            showToast({
+                                severity: "info",
+                                summary: "Downloads in progress",
+                                detail: "Missing models for this workflow are already downloading.",
+                                life: 3200,
+                            });
+                        }
+                        return;
+                    }
                     void syncResolvedUrlsIntoNativeMissingModelStore(preResolvedFrontendMissing);
                     showResultsDialog(
                         {
                             request_id: requestId,
-                            missing: preResolvedFrontendMissing,
+                            missing: activeFilteredFastPath,
                             found: [],
                             mismatches: [],
                         },
@@ -6658,6 +6966,26 @@ app.registerExtension({
                             found: [],
                             mismatches: []
                         };
+                    fastPathPayload.missing = await filterOutActiveDownloadsAsync(
+                        Array.isArray(fastPathPayload.missing) ? fastPathPayload.missing : []
+                    );
+                    if (aborted || myLoadGeneration !== currentWorkflowLoadGeneration) {
+                        return;
+                    }
+                    if (!fastPathPayload.missing.length) {
+                        const hasMismatch = Array.isArray(fastPathPayload.mismatches) && fastPathPayload.mismatches.length > 0;
+                        if (!hasMismatch && (options?.triggeredByWorkflowOpen || options?.suppressEmptyResults || options?.triggeredByRunHook)) {
+                            if (options?.triggeredByRunHook) {
+                                showToast({
+                                    severity: "info",
+                                    summary: "Downloads in progress",
+                                    detail: "Missing models for this workflow are already downloading.",
+                                    life: 3200,
+                                });
+                            }
+                            return;
+                        }
+                    }
                     void syncResolvedUrlsIntoNativeMissingModelStore(fastPathPayload.missing || []);
                     showResultsDialog(fastPathPayload, options || {});
                     return;
@@ -6718,6 +7046,8 @@ app.registerExtension({
                 const filterOutBackendFoundAndMismatchedModels = (entries, scanData) => {
                     if (!Array.isArray(entries) || !entries.length) return [];
                     const resolvedNames = new Set();
+                    const inProgressPaths = new Set();
+                    const inProgressBareNames = new Set();
                     const addResolved = (val) => {
                         const norm = normalizeWorkflowPath(val).toLowerCase();
                         if (!norm) return;
@@ -6727,6 +7057,19 @@ app.registerExtension({
                     };
                     const foundItems = Array.isArray(scanData?.found) ? scanData.found : [];
                     for (const item of foundItems) {
+                        if (item?.in_progress) {
+                            const fFolder = String(item?.folder || item?.suggested_folder || "").trim();
+                            const fRaw = String(item?.requested_path || item?.filename || item?.name || "").trim();
+                            const canonical = canonicalizeModelDestinationPath(fFolder, fRaw);
+                            if (canonical) {
+                                if (!fFolder && !canonical.includes("/")) {
+                                    inProgressBareNames.add(getPathBasename(canonical).toLowerCase());
+                                } else {
+                                    inProgressPaths.add(canonical);
+                                }
+                            }
+                            continue;
+                        }
                         addResolved(item?.filename);
                         addResolved(item?.name);
                         addResolved(item?.requested_path);
@@ -6741,7 +7084,7 @@ app.registerExtension({
                         addResolved(item?.requested_path);
                         addResolved(item?.clean_path);
                     }
-                    if (!resolvedNames.size) return entries;
+                    if (!resolvedNames.size && !inProgressPaths.size && !inProgressBareNames.size) return entries;
                     return entries.filter((entry) => {
                         const fn = normalizeWorkflowPath(entry?.filename || entry?.name || "").toLowerCase();
                         const req = normalizeWorkflowPath(entry?.requested_path || "").toLowerCase();
@@ -6749,6 +7092,20 @@ app.registerExtension({
                         if (fn && resolvedNames.has(fn)) return false;
                         if (req && resolvedNames.has(req)) return false;
                         if (base && resolvedNames.has(base)) return false;
+                        if (inProgressPaths.size || inProgressBareNames.size) {
+                            const entryFolder = String(
+                                entry?.locked_folder || entry?.folder || entry?.suggested_folder || entry?.directory || ""
+                            ).trim();
+                            const entryCanonical = canonicalizeModelDestinationPath(entryFolder, req || fn);
+                            if (entryCanonical && inProgressPaths.has(entryCanonical)) return false;
+                            if (base && inProgressBareNames.has(base)) return false;
+                            if (!entryFolder && entryCanonical && !entryCanonical.includes("/") && base) {
+                                const suffix = `/${base}`;
+                                for (const ip of inProgressPaths) {
+                                    if (ip.endsWith(suffix)) return false;
+                                }
+                            }
+                        }
                         return true;
                     });
                 };
@@ -6862,8 +7219,10 @@ app.registerExtension({
                 }
 
                 // Show results
-                data.missing = coalesceMissingEntriesByDestination(
-                    Array.isArray(data?.missing) ? data.missing : []
+                data.missing = filterOutActiveDownloads(
+                    coalesceMissingEntriesByDestination(
+                        Array.isArray(data?.missing) ? data.missing : []
+                    )
                 );
                 if (
                     aborted ||
@@ -10368,13 +10727,22 @@ app.registerExtension({
                 return false;
             }
 
-            const frontendMissingEntries =
+            const frontendMissingEntriesRaw =
                 await createRunHookFallbackMissingModelsFromFrontendStore(activeWorkflowOpenCandidates);
             if (myGen !== currentWorkflowLoadGeneration) {
                 return false;
             }
-            if (!frontendMissingEntries.length) {
+            if (!frontendMissingEntriesRaw.length) {
                 void applyResolvedFrontendMissingModelState(workflowOpenCandidates, [], []);
+                return false;
+            }
+
+            const frontendMissingEntries = await filterOutActiveDownloadsAsync(frontendMissingEntriesRaw);
+            if (myGen !== currentWorkflowLoadGeneration) {
+                return false;
+            }
+            if (!frontendMissingEntries.length) {
+                workflowOpenTriggeredForCurrentLoad = true;
                 return false;
             }
 
@@ -10478,11 +10846,13 @@ app.registerExtension({
                         life: 3200,
                     });
                 }
-                const filteredMissing = filterOutModelsValidInLiveGraph(
-                    filterRunHookEligibleMissingModels(
-                        Array.isArray(data?.missing) ? data.missing : []
-                    ),
-                    app?.rootGraph
+                const filteredMissing = filterOutActiveDownloads(
+                    filterOutModelsValidInLiveGraph(
+                        filterRunHookEligibleMissingModels(
+                            Array.isArray(data?.missing) ? data.missing : []
+                        ),
+                        app?.rootGraph
+                    )
                 );
                 void syncResolvedUrlsIntoNativeMissingModelStore(filteredMissing);
                 return {

@@ -2828,8 +2828,167 @@ _IN_PROGRESS_DOWNLOAD_STATUSES = {
 }
 
 
+def _canonical_model_destination(folder: str, raw_path: str) -> str:
+    """Return canonical lowercase 'folder/sub/file.ext' relative path under models/."""
+    f = str(folder or "").strip().replace("\\", "/")
+    f = re.sub(r"/+", "/", f).strip("/").lower()
+    if f.startswith("models/"):
+        f = f[len("models/"):]
+
+    p = str(raw_path or "").strip().replace("\\", "/")
+    p = re.sub(r"/+", "/", p).strip("/").lower()
+    if not p:
+        return ""
+
+    # Handle absolute disk paths like /workspace/ComfyUI/models/loras/wan/foo.safetensors
+    padded = f"/{p}"
+    models_marker = "/models/"
+    if models_marker in padded:
+        idx = padded.find(models_marker)
+        tail = padded[idx + len(models_marker):].strip("/")
+        if tail:
+            return tail
+
+    if p.startswith("models/"):
+        p = p[len("models/"):]
+
+    if not f:
+        return p
+
+    if p == f or p.startswith(f + "/"):
+        return p
+
+    p_dir, _, p_base = p.rpartition("/")
+    if not p_dir:
+        return f"{f}/{p}"
+
+    # Avoid duplicating trailing subfolder segments (e.g. folder="loras/wan", raw_path="wan/foo.safetensors")
+    if f == p_dir or f.endswith("/" + p_dir):
+        return f"{f}/{p_base}"
+
+    return f"{f}/{p}"
+
+
+def _extract_active_download_targets(active_items: list[dict]) -> dict[str, set[str]]:
+    """Build normalized path, folder, destination key, and bare-name sets from active downloads."""
+    paths: set[str] = set()
+    bare_names: set[str] = set()
+    folders: set[str] = set()
+    dest_keys: set[str] = set()
+
+    for info in active_items:
+        if not isinstance(info, dict):
+            continue
+        mode = str(info.get("download_mode") or "file").strip().lower()
+        dest_key = str(info.get("destination_key") or "").strip().lower()
+        retry_payload = info.get("retry_payload") if isinstance(info.get("retry_payload"), dict) else {}
+        folder = str(info.get("folder") or retry_payload.get("folder") or "").strip()
+
+        if mode == "folder":
+            norm_folder = re.sub(r"/+", "/", folder.replace("\\", "/")).strip("/").lower()
+            if norm_folder.startswith("models/"):
+                norm_folder = norm_folder[len("models/"):]
+            if norm_folder:
+                folders.add(norm_folder)
+            if dest_key:
+                dest_keys.add(dest_key)
+            continue
+
+        matched_specific = False
+        if dest_key.startswith("file|"):
+            parts = dest_key.split("|", 2)
+            if len(parts) == 3 and parts[2]:
+                canonical_dk = _canonical_model_destination(parts[1], parts[2])
+                if canonical_dk:
+                    paths.add(canonical_dk)
+                    matched_specific = True
+
+        disk_path = str(info.get("path") or "").strip()
+        if disk_path:
+            canonical_disk = _canonical_model_destination("", disk_path)
+            if canonical_disk:
+                paths.add(canonical_disk)
+                matched_specific = True
+
+        if not matched_specific:
+            explicit_target = str(info.get("target_filename") or retry_payload.get("target_filename") or "").strip()
+            name_hint = (
+                explicit_target
+                or str(info.get("filename") or "").strip()
+                or str(info.get("requested_path") or "").strip()
+                or str(info.get("display_name") or "").strip()
+            )
+            if folder and name_hint:
+                rel = os.path.basename(name_hint.replace("\\", "/")) if explicit_target else name_hint
+                canonical = _canonical_model_destination(folder, rel)
+                if canonical:
+                    paths.add(canonical)
+            elif name_hint:
+                norm_hint = _canonical_model_destination("", name_hint)
+                if "/" in norm_hint:
+                    paths.add(norm_hint)
+                elif norm_hint:
+                    bare_names.add(os.path.basename(norm_hint).lower())
+
+    return {
+        "paths": paths,
+        "bare_names": bare_names,
+        "folders": folders,
+        "dest_keys": dest_keys,
+    }
+
+
+def _entry_matches_active_downloads(entry: dict, targets: dict[str, set[str]]) -> bool:
+    """Return True if a missing-model entry targets a path currently being downloaded."""
+    mode = str(entry.get("download_mode") or "file").strip().lower()
+    folder = str(
+        entry.get("locked_folder")
+        or entry.get("folder")
+        or entry.get("suggested_folder")
+        or entry.get("directory")
+        or ""
+    ).strip()
+
+    if mode == "folder":
+        norm_folder = re.sub(r"/+", "/", folder.replace("\\", "/")).strip("/").lower()
+        if norm_folder.startswith("models/"):
+            norm_folder = norm_folder[len("models/"):]
+        if norm_folder and norm_folder in targets["folders"]:
+            return True
+        repo_id = str(entry.get("repo_id") or "").strip().lower()
+        url = str(entry.get("url") or "").strip().lower()
+        dk = f"folder|{norm_folder}|{repo_id}|{url}"
+        return dk in targets["dest_keys"]
+
+    raw_entry_path = str(
+        entry.get("requested_path")
+        or entry.get("filename")
+        or entry.get("display_name")
+        or ""
+    ).strip()
+    if not raw_entry_path:
+        return False
+
+    canonical_entry = _canonical_model_destination(folder, raw_entry_path)
+    if not canonical_entry:
+        return False
+    if canonical_entry in targets["paths"]:
+        return True
+
+    base = os.path.basename(canonical_entry).lower()
+    if base and base in targets["bare_names"]:
+        return True
+
+    if not folder and "/" not in canonical_entry and base:
+        suffix = f"/{base}"
+        if any(p.endswith(suffix) for p in targets["paths"]):
+            return True
+
+    return False
+
+
 def _filter_active_downloads_from_missing(result: dict) -> dict:
-    """Exclude models that are currently queued or actively downloading from missing results."""
+    """Exclude models that are currently queued or actively downloading to the same path from missing results."""
     if not isinstance(result, dict):
         return result
     missing = result.get("missing")
@@ -2843,46 +3002,59 @@ def _filter_active_downloads_from_missing(result: dict) -> dict:
             if isinstance(info, dict)
             and str(info.get("status") or "").strip().lower() in _IN_PROGRESS_DOWNLOAD_STATUSES
         ]
+        known_ids = set(download_status.keys())
+
+    with download_queue_lock:
+        for q_item in download_queue:
+            if not isinstance(q_item, dict):
+                continue
+            qid = str(q_item.get("download_id") or "").strip()
+            if qid and qid in known_ids:
+                continue
+            active_items.append(dict(q_item))
 
     if not active_items:
         return result
 
-    active_names = set()
-    for info in active_items:
-        for key in ("filename", "requested_path", "path", "target_filename", "display_name"):
-            val = str(info.get(key) or "").strip().replace("\\", "/")
-            if val:
-                active_names.add(os.path.basename(val).lower())
-
-    if not active_names:
+    targets = _extract_active_download_targets(active_items)
+    if not any(targets.values()):
         return result
 
     found = result.setdefault("found", [])
-    existing_found_names = {
-        os.path.basename(str(f.get("filename") or f.get("requested_path") or "").replace("\\", "/")).lower()
-        for f in found
-        if isinstance(f, dict)
-    }
+    existing_found_keys = set()
+    for f in found:
+        if not isinstance(f, dict):
+            continue
+        f_folder = str(f.get("folder") or f.get("suggested_folder") or "").strip()
+        f_raw = str(f.get("requested_path") or f.get("filename") or "").strip()
+        f_key = _canonical_model_destination(f_folder, f_raw)
+        if f_key:
+            existing_found_keys.add(f_key)
 
     remaining_missing = []
     for entry in missing:
         if not isinstance(entry, dict):
             remaining_missing.append(entry)
             continue
-        entry_names = {
-            os.path.basename(str(entry.get(key) or "").strip().replace("\\", "/")).lower()
-            for key in ("filename", "requested_path", "display_name")
-            if entry.get(key)
-        }
-        if entry_names & active_names:
+        if _entry_matches_active_downloads(entry, targets):
             canonical_name = str(entry.get("filename") or entry.get("requested_path") or "").strip()
-            base_lower = os.path.basename(canonical_name.replace("\\", "/")).lower()
-            if base_lower and base_lower not in existing_found_names:
-                existing_found_names.add(base_lower)
+            entry_folder = str(
+                entry.get("locked_folder")
+                or entry.get("folder")
+                or entry.get("suggested_folder")
+                or entry.get("directory")
+                or ""
+            ).strip()
+            found_key = _canonical_model_destination(
+                entry_folder,
+                str(entry.get("requested_path") or canonical_name).strip(),
+            )
+            if found_key and found_key not in existing_found_keys:
+                existing_found_keys.add(found_key)
                 found.append({
                     "filename": canonical_name,
                     "requested_path": entry.get("requested_path") or canonical_name,
-                    "folder": entry.get("folder") or entry.get("suggested_folder") or "",
+                    "folder": entry_folder,
                     "node_id": entry.get("node_id"),
                     "node_title": entry.get("node_title"),
                     "in_progress": True,
@@ -3842,6 +4014,7 @@ def setup(app_or_server):
             _set_download_status(download_id, {
                 "status": "queued",
                 "filename": filename,
+                "target_filename": item.get("target_filename"),
                 "display_name": item.get("display_name") or filename,
                 "requested_path": item.get("requested_path"),
                 "folder": folder,
